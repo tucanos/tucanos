@@ -271,36 +271,137 @@ impl Topology {
         self.parents.get(&(topo0, topo1)).copied()
     }
 
-    /// Remove all the nodes for which `filter` returns true. The removed tags are also removed
-    /// from the parents and children of the remaining nodes, but these nodes are kept (the children
-    /// of a removed node are not removed). `filter` is called with the dimension and the tag, and
-    /// tags are only unique per dimension, so the dimension should be checked by `filter`.
-    pub fn clear<F: FnMut(TopoTag) -> bool>(&mut self, mut filter: F) {
-        let mut new_entities = vec![Vec::new(); self.dim as usize + 1];
-        for dim in 0..=self.dim {
+    /// Check internal hierarchy consistency.
+    ///
+    /// Every node below the top layer must have at least one parent and all parent
+    /// references must exist in the layer above. For inferred layers
+    /// (dimensions `< self.dim - 1`), no two nodes may share exactly the same parent
+    /// set.
+    pub fn check(&self) -> Result<()> {
+        for dim in 0..self.dim {
             for node in &self.entities[dim as usize] {
-                if !filter(node.tag) {
-                    let dim = node.tag.0;
-                    let new_node = TopoNode {
-                        tag: node.tag,
-                        children: node
-                            .children
-                            .iter()
-                            .copied()
-                            .filter(|&n| !filter((dim - 1, n)))
-                            .collect(),
-                        parents: node
-                            .parents
-                            .iter()
-                            .copied()
-                            .filter(|&n| !filter((dim + 1, n)))
-                            .collect(),
-                    };
-                    new_entities[dim as usize].push(new_node);
+                let mut parents = node.parents.iter().copied().collect::<Vec<_>>();
+                if parents.is_empty() {
+                    return Err(Error::from(&format!(
+                        "Invalid parents for tag {:?}: empty parent set",
+                        node.tag
+                    )));
+                }
+                parents.sort_unstable();
+
+                for &p in &parents {
+                    let parent = (dim + 1, p);
+                    if self.get(parent).is_none() {
+                        return Err(Error::from(&format!("TopoTag {parent:?} not present")));
+                    }
+                }
+
+                // Face tags (dimension self.dim - 1) may share parent element tags.
+                // The uniqueness rule only applies to inferred lower-dimensional tags.
+                if dim + 1 < self.dim {
+                    let nodes = self.get_from_parents(dim, parents.iter().copied());
+                    if nodes.len() > 1 {
+                        return Err(Error::from(&format!(
+                            "Multiple nodes with parents {parents:?}: {nodes:?}"
+                        )));
+                    }
                 }
             }
         }
+
+        Ok(())
+    }
+
+    /// Remove all nodes for which `filter` returns true, then prune orphan nodes.
+    ///
+    /// A node is orphaned if all its parents were removed. Orphan pruning is applied
+    /// from top to bottom so lower-dimensional descendants that lose every parent are
+    /// removed as well. For inferred layers (`dim < self.dim - 1`), if two surviving
+    /// nodes end up with the exact same surviving parent set, only the first one is
+    /// kept. `filter` is called with `(dim, tag)`, and tags are only unique per
+    /// dimension, so the dimension should be checked by `filter`.
+    pub fn clear<F: FnMut(TopoTag) -> bool>(&mut self, mut filter: F) {
+        let n_dims = self.dim as usize + 1;
+
+        let mut removed = FxHashSet::with_hasher(FxBuildHasher);
+        for dim in 0..=self.dim {
+            for node in &self.entities[dim as usize] {
+                if filter(node.tag) {
+                    removed.insert(node.tag);
+                }
+            }
+        }
+
+        let mut kept = vec![FxHashSet::with_hasher(FxBuildHasher); n_dims];
+        for node in &self.entities[self.dim as usize] {
+            if !removed.contains(&node.tag) {
+                kept[self.dim as usize].insert(node.tag.1);
+            }
+        }
+
+        for dim in (0..self.dim).rev() {
+            let mut seen_parent_sets = FxHashSet::with_hasher(FxBuildHasher);
+            for node in &self.entities[dim as usize] {
+                if removed.contains(&node.tag) {
+                    continue;
+                }
+                let mut surviving_parents = node
+                    .parents
+                    .iter()
+                    .copied()
+                    .filter(|p| kept[(dim + 1) as usize].contains(p))
+                    .collect::<Vec<_>>();
+                if surviving_parents.is_empty() {
+                    continue;
+                }
+
+                // Face tags (dimension self.dim - 1) may share parent element tags.
+                // The uniqueness rule only applies to inferred lower-dimensional tags.
+                if dim + 1 < self.dim {
+                    surviving_parents.sort_unstable();
+                    if !seen_parent_sets.insert(surviving_parents) {
+                        continue;
+                    }
+                }
+
+                kept[dim as usize].insert(node.tag.1);
+            }
+        }
+
+        let mut new_entities = vec![Vec::new(); n_dims];
+        for dim in 0..=self.dim {
+            for node in &self.entities[dim as usize] {
+                if !kept[dim as usize].contains(&node.tag.1) {
+                    continue;
+                }
+
+                let new_node = TopoNode {
+                    tag: node.tag,
+                    children: if dim > 0 {
+                        node.children
+                            .iter()
+                            .copied()
+                            .filter(|c| kept[(dim - 1) as usize].contains(c))
+                            .collect()
+                    } else {
+                        FxHashSet::with_hasher(FxBuildHasher)
+                    },
+                    parents: if dim < self.dim {
+                        node.parents
+                            .iter()
+                            .copied()
+                            .filter(|p| kept[(dim + 1) as usize].contains(p))
+                            .collect()
+                    } else {
+                        FxHashSet::with_hasher(FxBuildHasher)
+                    },
+                };
+
+                new_entities[dim as usize].push(new_node);
+            }
+        }
         self.entities = new_entities;
+        self.compute_parents();
     }
 
     fn update_tags<C: Simplex>(
@@ -603,11 +704,10 @@ impl MeshTopology {
     /// Check that the topology hierarchy is valid for `mesh`.
     ///
     /// The element and face layers must match the unique element and face tags in
-    /// `mesh`. Every node in a lower layer must have a non-empty set of parents that
-    /// reference existing nodes in the layer above, and no two inferred edge or node
-    /// tags may share the same parent set. The parents stored on each tagged face must
-    /// match the element tags adjacent to that face. Finally, every vertex must have
-    /// a tag that names an existing hierarchy node.
+    /// `mesh`. Parent/child hierarchy consistency is validated by
+    /// `Topology::check`. The parents stored on each tagged face must match the
+    /// element tags adjacent to that face. Finally, every vertex must have a tag
+    /// that names an existing hierarchy node.
     pub fn check<const D: usize, M: Mesh<D>>(&self, mesh: &M) -> Result<()> {
         let d = M::C::DIM as Dim;
 
@@ -646,54 +746,24 @@ impl MeshTopology {
         check_layer(d, mesh.etags().collect())?;
         check_layer(d - 1, mesh.ftags().collect())?;
 
-        for dim in 0..d {
-            for node in &self.topo.entities[dim as usize] {
-                let mut parents = node.parents.iter().copied().collect::<Vec<_>>();
-                if parents.is_empty() {
-                    return Err(Error::from(&format!(
-                        "Invalid parents for tag {:?}: empty parent set",
-                        node.tag
-                    )));
-                }
-                parents.sort_unstable();
-                for &p in &parents {
-                    let parent = (dim + 1, p);
-                    if self.topo.get(parent).is_none() {
-                        return Err(Error::from(&format!("TopoTag {parent:?} not present")));
-                    }
-                }
-                // Face tags (dimension d - 1) are provided by the mesh and may share
-                // their parent element tag set; the uniqueness rule only applies to
-                // the inferred edge and node tags.
-                if dim + 1 < d {
-                    let nodes = self.topo.get_from_parents(dim, parents.iter().copied());
-                    if nodes.len() > 1 {
-                        return Err(Error::from(&format!(
-                            "Multiple nodes with parents {parents:?}: {nodes:?}"
-                        )));
-                    }
-                }
-            }
-        }
+        self.topo.check()?;
 
         let face2elems = get_face_to_elem(mesh.elems());
         for (f, t) in mesh.faces().zip(mesh.ftags()) {
             if t == 0 {
                 continue;
             }
-            let node = match self.topo.get((d - 1, t)) {
-                Some(node) => node,
-                None => return Err(Error::from(&format!("Tag {:?} not present", (d - 1, t)))),
+            let Some(node) = self.topo.get((d - 1, t)) else {
+                return Err(Error::from(&format!("Tag {:?} not present", (d - 1, t))));
             };
             let etags = face2elems
                 .get(&f.sorted())
-                .map(|elems| {
+                .map_or_else(FxHashSet::default, |elems| {
                     elems
                         .iter()
                         .map(|&i| mesh.etag(i))
                         .collect::<FxHashSet<_>>()
-                })
-                .unwrap_or_default();
+                });
             if etags != node.parents {
                 let mut inferred = etags.into_iter().collect::<Vec<_>>();
                 inferred.sort_unstable();
@@ -728,19 +798,85 @@ impl MeshTopology {
 
 #[cfg(test)]
 mod tests {
-    use tmesh::{
-        Vert2d, Vert3d,
-        mesh::{GenericMesh, Mesh, Simplex, Tetrahedron, Triangle},
-    };
+    use tmesh::mesh::{GenericMesh, Mesh, Simplex, Tetrahedron, Triangle};
 
     use crate::{
-        Tag,
+        Tag, TopoTag,
         mesh::{
             Topology,
-            test_meshes::{test_mesh_2d, test_mesh_2d_nobdy, test_mesh_3d},
+            test_meshes::{
+                test_mesh_2d, test_mesh_2d_nobdy, test_mesh_3d, test_mesh_3d_single_tet,
+            },
             topology::MeshTopology,
         },
     };
+
+    fn parents_of(topo: &Topology, tag: TopoTag) -> Vec<Tag> {
+        let mut parents = topo
+            .get(tag)
+            .unwrap()
+            .parents
+            .iter()
+            .copied()
+            .collect::<Vec<_>>();
+        parents.sort_unstable();
+        parents
+    }
+
+    fn conflicting_tags_square() -> GenericMesh<2, Triangle<u32>> {
+        let verts = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let elems = [[0u32, 1, 2], [0, 2, 3]];
+        let faces = [[0u32, 1], [1, 2], [2, 3], [3, 0]];
+        GenericMesh::from_slices(&verts, &elems, &[1, 1], &faces, &[1, 2, 3, 4])
+    }
+
+    /// Three tetrahedra share edge `(0, 1)` and a fourth one touches vertex `0` only.
+    fn pinched_tets_mesh() -> GenericMesh<3, Tetrahedron<u32>> {
+        let verts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 1.0, -1.0],
+            [0.0, -1.0, 1.0],
+            [2.0, 2.0, 0.0],
+            [2.0, 0.0, 2.0],
+            [0.0, 2.0, 2.0],
+        ];
+        let elems = [[0u32, 1, 2, 3], [0, 1, 4, 5], [0, 1, 6, 7], [0, 8, 9, 10]];
+        let faces: [[u32; 3]; 0] = [];
+        let ftags: [Tag; 0] = [];
+        let mut mesh = GenericMesh::from_slices(&verts, &elems, &[1; 4], &faces, &ftags);
+        mesh.fix().unwrap();
+        mesh.ftags_mut().for_each(|t| *t = 1);
+        mesh
+    }
+
+    fn corner_2d_mesh(etags: [Tag; 2]) -> GenericMesh<2, Triangle<u32>> {
+        let verts = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.0, 1.0], [2.0, 1.0]];
+        let elems = [[0u32, 1, 3], [1, 2, 4]];
+        let faces: [[u32; 2]; 0] = [];
+        let ftags: [Tag; 0] = [];
+        GenericMesh::from_slices(&verts, &elems, &etags, &faces, &ftags)
+    }
+
+    fn corner_3d_mesh(etags: [Tag; 2]) -> GenericMesh<3, Tetrahedron<u32>> {
+        let verts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+            [0.0, 0.0, 0.5],
+        ];
+        let elems = [[0u32, 1, 2, 6], [3, 5, 4, 6]];
+        let faces: [[u32; 3]; 0] = [];
+        let ftags: [Tag; 0] = [];
+        GenericMesh::from_slices(&verts, &elems, &etags, &faces, &ftags)
+    }
 
     #[test]
     fn test_insert() {
@@ -831,10 +967,12 @@ mod tests {
         let is_removed = |tag: Tag| tag == -4 || tag == -5;
 
         // Filtering on the tag only also removes edges -4 and -5: both vertices are left with the
-        // parents {-1} and cannot be distinguished anymore
+        // parents {-1}. After clear deduplication, only one of these nodes is kept.
         let mut t0 = t.clone();
         t0.clear(|(_, tag)| is_removed(tag));
-        assert!(t0.get_from_parents_or_create(0, [-1]).is_err());
+        assert_eq!(t0.get_from_parents_or_create(0, [-1]).unwrap(), -1);
+        assert!(t0.get((0, -1)).is_some());
+        assert!(t0.get((0, -2)).is_none());
 
         // Filtering on the face dimension only removes the faces
         t.clear(|(dim, tag)| dim == 2 && is_removed(tag));
@@ -859,6 +997,144 @@ mod tests {
     fn test_insert_invalid_parent() {
         let mut t = Topology::new(3);
         t.insert((2, 1), [1]);
+    }
+
+    #[test]
+    fn test_clear_2d_1() {
+        let mut t = Topology::new(2);
+        t.insert((2, 1), []);
+        t.insert((1, 1), [1]);
+        t.insert((1, 2), [1]);
+        t.insert((1, 3), [1]);
+        t.insert((0, 1), [1]);
+        t.insert((0, 2), [1, 2]);
+        t.insert((0, 3), [2, 3]);
+        t.insert((0, 4), [3]);
+
+        t.clear(|(dim, tag)| dim == 1 && tag == 3);
+        println!("{t}");
+        t.check().unwrap();
+    }
+
+    #[test]
+    fn test_clear_2d_2() {
+        let mut t = Topology::new(2);
+        t.insert((2, 1), []);
+        t.insert((1, 1), [1]);
+        t.insert((1, 2), [1]);
+        t.insert((1, 3), [1]);
+        t.insert((0, 1), [1]);
+        t.insert((0, 2), [1, 2]);
+        t.insert((0, 3), [2, 3]);
+        t.insert((0, 4), [3]);
+        t.insert((0, 5), [1, 2, 3]);
+
+        t.clear(|(dim, tag)| dim == 1 && tag == 3);
+        println!("{t}");
+        t.check().unwrap();
+        assert!(t.get((0, 2)).is_some());
+        assert!(t.get((0, 5)).is_none());
+    }
+
+    #[test]
+    fn test_clear_3d_faces() {
+        // A single volume with four faces, six edges and four nodes.
+        let mut t = Topology::new(3);
+        t.insert((3, 1), []);
+
+        for f in 1..=4 {
+            t.insert((2, f), [1]);
+        }
+
+        // Keep one face untouched so edges/nodes attached to it survive.
+        t.insert((1, 1), [1, 2]);
+        t.insert((1, 2), [1, 3]);
+        t.insert((1, 3), [1, 4]);
+        t.insert((1, 4), [2, 3]);
+        t.insert((1, 5), [2, 4]);
+        t.insert((1, 6), [3, 4]);
+
+        t.insert((0, 1), [1, 2, 3]);
+        t.insert((0, 2), [1, 4, 5]);
+        t.insert((0, 3), [2, 4, 6]);
+        t.insert((0, 4), [3, 5, 6]);
+
+        t.check().unwrap();
+
+        // Remove faces 3 and 4. Edges/nodes that only depend on them must be pruned.
+        t.clear(|(dim, tag)| dim == 2 && (tag == 3 || tag == 4));
+
+        t.check().unwrap();
+
+        assert!(t.get((2, 1)).is_some());
+        assert!(t.get((2, 2)).is_some());
+        assert!(t.get((2, 3)).is_none());
+        assert!(t.get((2, 4)).is_none());
+
+        // Edge (2,3) survives, (2,4), (3,4) are removed as orphans.
+        assert!(t.get((1, 1)).is_some());
+        assert!(t.get((1, 4)).is_some());
+        assert!(t.get((1, 5)).is_none());
+        assert!(t.get((1, 6)).is_none());
+
+        // Nodes touching removed orphan edges are pruned too.
+        assert!(t.get((0, 1)).is_some());
+        assert!(t.get((0, 2)).is_some());
+        assert!(t.get((0, 3)).is_some());
+        assert!(t.get((0, 4)).is_none());
+    }
+
+    #[test]
+    fn test_clear_3d_edges() {
+        // Same tetrahedral hierarchy as above.
+        let mut t = Topology::new(3);
+        t.insert((3, 1), []);
+
+        for f in 1..=4 {
+            t.insert((2, f), [1]);
+        }
+
+        t.insert((1, 1), [1, 2]);
+        t.insert((1, 2), [1, 3]);
+        t.insert((1, 3), [1, 4]);
+        t.insert((1, 4), [2, 3]);
+        t.insert((1, 5), [2, 4]);
+        t.insert((1, 6), [3, 4]);
+
+        t.insert((0, 1), [1, 2, 3]);
+        t.insert((0, 2), [1, 4, 5]);
+        t.insert((0, 3), [2, 4, 6]);
+        t.insert((0, 4), [3, 5, 6]);
+
+        // Remove one edge. Nodes depending on this edge only should be pruned if orphaned,
+        // others should remain with updated parent sets.
+        t.clear(|(dim, tag)| dim == 1 && tag == 6);
+
+        t.check().unwrap();
+
+        assert!(t.get((1, 6)).is_none());
+        assert!(t.get((1, 1)).is_some());
+        assert!(t.get((1, 2)).is_some());
+
+        // Node 4 had parents [3,5,6] and should survive as [3,5], while node 3 keeps [2,4].
+        assert!(t.get((0, 4)).is_some());
+        let p4 = t
+            .get((0, 4))
+            .unwrap()
+            .parents
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(p4, [3, 5].into_iter().collect());
+
+        let p3 = t
+            .get((0, 3))
+            .unwrap()
+            .parents
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(p3, [2, 4].into_iter().collect());
     }
 
     #[test]
@@ -968,19 +1244,7 @@ mod tests {
 
     #[test]
     fn test_corner_2d_1() {
-        let verts = vec![
-            Vert2d::new(0.0, 0.0),
-            Vert2d::new(1.0, 0.0),
-            Vert2d::new(2.0, 0.0),
-            Vert2d::new(0.0, 1.0),
-            Vert2d::new(2.0, 1.0),
-        ];
-        let elems = vec![Triangle::<u32>::new(0, 1, 3), Triangle::new(1, 2, 4)];
-        let etags = vec![1, 1];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_2d_mesh([1, 1]);
         mesh.fix().unwrap();
         let mtopo = MeshTopology::new(&mesh);
         let topo = mtopo.topo();
@@ -992,19 +1256,7 @@ mod tests {
 
     #[test]
     fn test_corner_2d_2() {
-        let verts = vec![
-            Vert2d::new(0.0, 0.0),
-            Vert2d::new(1.0, 0.0),
-            Vert2d::new(2.0, 0.0),
-            Vert2d::new(0.0, 1.0),
-            Vert2d::new(2.0, 1.0),
-        ];
-        let elems = vec![Triangle::<u32>::new(0, 1, 3), Triangle::new(1, 2, 4)];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_2d_mesh([1, 2]);
         mesh.fix().unwrap();
         let mtopo = MeshTopology::new(&mesh);
         let topo = mtopo.topo();
@@ -1016,21 +1268,7 @@ mod tests {
 
     #[test]
     fn test_corner_2d_2_split() {
-        let verts = vec![
-            Vert2d::new(0.0, 0.0),
-            Vert2d::new(1.0, 0.0),
-            Vert2d::new(2.0, 0.0),
-            Vert2d::new(0.0, 1.0),
-            Vert2d::new(2.0, 1.0),
-        ];
-        let elems = vec![Triangle::<u32>::new(0, 1, 3), Triangle::new(1, 2, 4)];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags)
-            .split()
-            .split();
+        let mut mesh = corner_2d_mesh([1, 2]).split().split();
         mesh.fix().unwrap();
         let mtopo = MeshTopology::new(&mesh);
         let topo = mtopo.topo();
@@ -1042,24 +1280,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_1() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 2]);
         mesh.fix().unwrap();
         let mtopo = MeshTopology::new(&mesh);
         let topo = mtopo.topo();
@@ -1072,24 +1293,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_1_split() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 2]);
         mesh.fix().unwrap();
 
         let mesh = mesh.split().split();
@@ -1104,24 +1308,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_2() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 2]);
         mesh.fix().unwrap();
         mesh.etags_mut().for_each(|t| *t = 1);
         let mtopo = MeshTopology::new(&mesh);
@@ -1135,24 +1322,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_2_split() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 2]);
         mesh.fix().unwrap();
         mesh.etags_mut().for_each(|t| *t = 1);
 
@@ -1168,24 +1338,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_3() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 1];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 1]);
         mesh.fix().unwrap();
 
         let mtopo = MeshTopology::new(&mesh);
@@ -1199,24 +1352,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_3_split() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 1];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 1]);
         mesh.fix().unwrap();
 
         let mesh = mesh.split().split();
@@ -1231,24 +1367,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_4() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 2]);
         mesh.fix().unwrap();
         mesh.ftags_mut().enumerate().for_each(|(i, t)| {
             if *t == 2 {
@@ -1267,24 +1386,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_4_split() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 2]);
         mesh.fix().unwrap();
         mesh.ftags_mut().enumerate().for_each(|(i, t)| {
             if *t == 2 {
@@ -1304,24 +1406,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_5() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 2]);
         mesh.fix().unwrap();
         mesh.etags_mut().for_each(|t| *t = 1);
         mesh.ftags_mut().enumerate().for_each(|(i, t)| {
@@ -1341,24 +1426,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_5_split() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 2];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 2]);
         mesh.fix().unwrap();
         mesh.etags_mut().for_each(|t| *t = 1);
         mesh.ftags_mut().enumerate().for_each(|(i, t)| {
@@ -1379,24 +1447,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_6() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 1];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 1]);
         mesh.fix().unwrap();
         mesh.etags_mut().for_each(|t| *t = 1);
         let faces = mesh.faces().collect::<Vec<_>>();
@@ -1421,24 +1472,7 @@ mod tests {
 
     #[test]
     fn test_corner_3d_6_split() {
-        let verts = vec![
-            Vert3d::new(0.0, 0.0, 0.0),
-            Vert3d::new(1.0, 0.0, 0.0),
-            Vert3d::new(0.0, 1.0, 0.0),
-            Vert3d::new(0.0, 0.0, 1.0),
-            Vert3d::new(1.0, 0.0, 1.0),
-            Vert3d::new(0.0, 1.0, 1.0),
-            Vert3d::new(0.0, 0.0, 0.5),
-        ];
-        let elems = vec![
-            Tetrahedron::<u32>::new(0, 1, 2, 6),
-            Tetrahedron::new(3, 5, 4, 6),
-        ];
-        let etags = vec![1, 1];
-        let faces = vec![];
-        let ftags = vec![];
-
-        let mut mesh = GenericMesh::from_vecs(verts, elems, etags, faces, ftags);
+        let mut mesh = corner_3d_mesh([1, 1]);
         mesh.fix().unwrap();
         mesh.etags_mut().for_each(|t| *t = 1);
         let faces = mesh.faces().collect::<Vec<_>>();
@@ -1469,25 +1503,7 @@ mod tests {
         // and the opposite-edge rings around vertex 0 are disconnected. At vertex 0
         // the single-vertex-contact fix reaches the `dim == 0` branch with no missing
         // face tags: it creates a ghost edge tag with an empty parent set.
-        let verts = [
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [0.0, 0.0, 1.0],
-            [0.0, -1.0, 0.0],
-            [0.0, 0.0, -1.0],
-            [0.0, 1.0, -1.0],
-            [0.0, -1.0, 1.0],
-            [2.0, 2.0, 0.0],
-            [2.0, 0.0, 2.0],
-            [0.0, 2.0, 2.0],
-        ];
-        let elems = [[0u32, 1, 2, 3], [0, 1, 4, 5], [0, 1, 6, 7], [0, 8, 9, 10]];
-        let faces: [[u32; 3]; 0] = [];
-        let ftags: [Tag; 0] = [];
-        let mut mesh = GenericMesh::from_slices(&verts, &elems, &[1; 4], &faces, &ftags);
-        mesh.fix().unwrap();
-        mesh.ftags_mut().for_each(|t| *t = 1);
+        let mesh = pinched_tets_mesh();
 
         let mtopo = MeshTopology::new(&mesh);
         let msg = mtopo.check(&mesh).unwrap_err().to_string();
@@ -1501,10 +1517,7 @@ mod tests {
         // boundary edges carry four different tags, so each corner belongs to two
         // tagged entities of dimension 1: construction first assigns the ambiguous
         // (1, 0) sentinel, then resolves it into a node tag.
-        let verts = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
-        let elems = [[0u32, 1, 2], [0, 2, 3]];
-        let faces = [[0u32, 1], [1, 2], [2, 3], [3, 0]];
-        let mesh = GenericMesh::from_slices(&verts, &elems, &[1, 1], &faces, &[1, 2, 3, 4]);
+        let mesh = conflicting_tags_square();
 
         let mut mtopo = MeshTopology::new(&mesh);
         assert_eq!(mtopo.vtags()[1].0, 0);
@@ -1515,5 +1528,243 @@ mod tests {
         mtopo.vtags[1] = (1, 0);
         let msg = mtopo.check(&mesh).unwrap_err().to_string();
         assert!(msg.contains("Some vertices are not tagged"), "{msg}");
+    }
+
+    #[test]
+    fn test_edge_tag_from_two_face_tags() {
+        let mesh = test_mesh_3d_single_tet();
+        let mtopo = MeshTopology::new(&mesh);
+
+        // Edge (0, 1) is shared by faces tagged 1 and 2.
+        let nodes = mtopo.topo().get_from_parents(1, [1, 2]);
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].tag.0, 1);
+        assert_ne!(nodes[0].tag.1, 0);
+        mtopo.check(&mesh).unwrap();
+    }
+
+    #[test]
+    fn test_edge_tag_from_more_than_two_faces_and_single_edge_node() {
+        let mesh = pinched_tets_mesh();
+        let mtopo = MeshTopology::new(&mesh);
+
+        // Edge (0, 1) belongs to six tagged faces, all with tag 1. No other edge
+        // is tagged, so vertex 1 gets a node tag with that single edge as parent.
+        let edges = mtopo.topo().get_from_parents(1, [1]);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(parents_of(mtopo.topo(), mtopo.vtags()[1]), vec![1]);
+
+        // The hierarchy itself is invalid because vertex 0 gets an empty-parent
+        // ghost edge; `test_check_empty_parent_ghost_edge_tag` checks that error.
+        mtopo.check(&mesh).unwrap_err();
+    }
+
+    #[test]
+    #[should_panic(expected = "single tagged face")]
+    fn test_edge_with_single_tagged_face_panics() {
+        // The extra face (0, 1, 4) is not a tetrahedron face, but it is listed as a
+        // tagged face. Edges (0, 4) and (1, 4) then belong to a single tagged face.
+        let verts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [2.0, 0.0, 1.0],
+        ];
+        let elems = [[0u32, 1, 2, 3], [4, 5, 6, 7]];
+        let mut faces = Vec::new();
+        for &e in &elems {
+            let tet = Tetrahedron::<u32>::from(e);
+            faces.extend(tet.faces());
+        }
+        faces.push(Triangle::new(0, 1, 4));
+        let ftags = vec![1; faces.len()];
+        let mesh: GenericMesh<3, Tetrahedron<u32>> =
+            GenericMesh::from_slices(&verts, &elems, &[1, 1], &faces, &ftags);
+
+        let _ = MeshTopology::new(&mesh);
+    }
+
+    #[test]
+    fn test_node_tag_from_multiple_edges() {
+        let mesh = conflicting_tags_square();
+        let mtopo = MeshTopology::new(&mesh);
+
+        let tag = mtopo.vtags()[1];
+        assert_eq!(tag.0, 0);
+        assert_eq!(parents_of(mtopo.topo(), tag), vec![1, 2]);
+        mtopo.check(&mesh).unwrap();
+    }
+
+    #[test]
+    fn test_single_vertex_contact_2d_surface_in_3d() {
+        // Two triangles in an ambient 3D mesh touch only at vertex 0. Their
+        // opposite-edge rings are disconnected, so the surface-specific
+        // single-vertex-contact repair must resolve that vertex.
+        let verts = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 2.0],
+        ];
+        let elems = [[0u32, 1, 2], [0, 3, 4]];
+        let faces = [[0u32, 1], [1, 2], [2, 0], [0, 3], [3, 4], [4, 0]];
+        let mesh: GenericMesh<3, Triangle<u32>> =
+            GenericMesh::from_slices(&verts, &elems, &[1, 1], &faces, &[1, 2, 3, 4, 5, 6]);
+
+        let mtopo = MeshTopology::new(&mesh);
+        let tag = mtopo.vtags()[0];
+        assert_eq!(tag.0, 0);
+        assert_ne!(tag.1, 0);
+        assert!(mtopo.topo().get(tag).is_some());
+        assert!(parents_of(mtopo.topo(), tag).contains(&7));
+        assert!(mtopo.topo().get((1, 7)).unwrap().parents.is_empty());
+
+        // The ghost tag is an unexpected node in the face layer here, so the
+        // layer comparison reports it before the empty-parent check is reached.
+        let msg = mtopo.check(&mesh).unwrap_err().to_string();
+        assert!(msg.contains("not present in the mesh"), "{msg}");
+    }
+
+    #[test]
+    fn test_new_from_reuses_and_keeps_extra_tags() {
+        let mut global_mesh = test_mesh_2d();
+        global_mesh.fix().unwrap();
+        let global = MeshTopology::new(&global_mesh);
+
+        let reused = MeshTopology::new_from(&global_mesh, global.topo().clone());
+        assert_eq!(reused.topo().tags(2), global.topo().tags(2));
+        assert_eq!(reused.vtags(), global.vtags());
+
+        // A local mesh with a single element tag has no interface face. Building
+        // from the global hierarchy keeps its element tag 2 and interface face tag.
+        let mut local_mesh = test_mesh_2d();
+        local_mesh.etags_mut().for_each(|t| *t = 1);
+        local_mesh.ftags_mut().for_each(|t| *t += 5);
+        let local = MeshTopology::new_from(&local_mesh, global.topo().clone());
+
+        assert!(local.topo().get((2, 2)).is_some());
+        assert!(local.topo().get((1, 5)).is_some());
+        let msg = local.check(&local_mesh).unwrap_err().to_string();
+        assert!(msg.contains("not present in the mesh"), "{msg}");
+    }
+
+    #[test]
+    fn test_check_layer_tag_mismatch() {
+        let mut mesh = test_mesh_2d();
+        mesh.fix().unwrap();
+
+        let mut mtopo = MeshTopology::new(&mesh);
+        mtopo.topo.entities[2].retain(|n| n.tag.1 != 1);
+        let msg = mtopo.check(&mesh).unwrap_err().to_string();
+        assert!(
+            msg.contains("Tag (2, 1) not present in the topology"),
+            "{msg}"
+        );
+
+        let mut mtopo = MeshTopology::new(&mesh);
+        mtopo.topo.insert((2, 99), []);
+        let msg = mtopo.check(&mesh).unwrap_err().to_string();
+        assert!(msg.contains("Tag (2, 99) not present in the mesh"), "{msg}");
+    }
+
+    #[test]
+    fn test_check_dangling_parent() {
+        let mut mesh = test_mesh_2d();
+        mesh.fix().unwrap();
+        let mut mtopo = MeshTopology::new(&mesh);
+
+        let missing = mtopo.topo.get_available_tag(1);
+        mtopo.topo.entities[0][0].parents = std::iter::once(missing).collect();
+
+        let msg = mtopo.check(&mesh).unwrap_err().to_string();
+        assert!(msg.contains("TopoTag"), "{msg}");
+        assert!(msg.contains("not present"), "{msg}");
+    }
+
+    #[test]
+    fn test_check_duplicate_inferred_parents() {
+        let mut mesh = test_mesh_2d();
+        mesh.fix().unwrap();
+        let mut mtopo = MeshTopology::new(&mesh);
+
+        let parents = mtopo.topo.entities[0][0].parents.clone();
+        let duplicate = mtopo.topo.get_available_tag(0);
+        mtopo.topo.insert((0, duplicate), parents);
+
+        let msg = mtopo.check(&mesh).unwrap_err().to_string();
+        assert!(msg.contains("Multiple nodes with parents"), "{msg}");
+    }
+
+    #[test]
+    fn test_check_invalid_face_parents() {
+        let mut mesh = test_mesh_2d();
+        mesh.fix().unwrap();
+        let mut mtopo = MeshTopology::new(&mesh);
+
+        let node = mtopo.topo.entities[1]
+            .iter_mut()
+            .find(|n| n.parents.len() == 1 && n.parents.contains(&1))
+            .unwrap();
+        node.parents = std::iter::once(2).collect();
+
+        let msg = mtopo.check(&mesh).unwrap_err().to_string();
+        assert!(msg.contains("Invalid parents for face tag"), "{msg}");
+    }
+
+    #[test]
+    fn test_check_invalid_vertex_dimension() {
+        let mut mesh = test_mesh_2d();
+        mesh.fix().unwrap();
+        let mut mtopo = MeshTopology::new(&mesh);
+
+        mtopo.vtags[0] = (3, 1);
+        let msg = mtopo.check(&mesh).unwrap_err().to_string();
+        assert!(msg.contains("Invalid tag"), "{msg}");
+    }
+
+    #[test]
+    fn test_get_from_parents_or_create_errors_and_negative_tags() {
+        let mut topo = Topology::new(2);
+        topo.insert((2, 1), []);
+        topo.insert((1, 1), [1]);
+        topo.insert((1, 2), [1]);
+
+        let msg = topo
+            .get_from_parents_or_create(1, [1])
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("Multiple nodes with parents"), "{msg}");
+
+        let mut topo = Topology::new(2);
+        topo.insert((2, -1), []);
+        let tag = topo.get_from_parents_or_create(1, [-1]).unwrap();
+        assert!(tag < 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "tag cannot be 0")]
+    fn test_insert_zero_tag_panics() {
+        let mut topo = Topology::new(2);
+        topo.insert((1, 0), []);
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid dimension")]
+    fn test_get_invalid_dimension_panics() {
+        let topo = Topology::new(2);
+        let _ = topo.get((3, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "not found in f2tag")]
+    fn test_face_not_found_in_f2tag_panics() {
+        let mut mesh = test_mesh_3d_single_tet();
+        mesh.remove_faces(|t| t == 1);
+        let _ = MeshTopology::new(&mesh);
     }
 }
