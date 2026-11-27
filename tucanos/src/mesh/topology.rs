@@ -105,6 +105,92 @@ impl Topology {
         Ok(())
     }
 
+    fn node_id(tag: TopoTag) -> String {
+        let sign = if tag.1 < 0 { "n" } else { "p" };
+        format!("d{}_{}_{}", tag.0, sign, tag.1.abs())
+    }
+
+    /// Save the topology as a Graphviz DOT graph.
+    pub fn to_dot(&self, fname: &str) -> Result<()> {
+        let mut file = File::create(fname)?;
+        writeln!(file, "digraph topology {{")?;
+        writeln!(file, "  rankdir=TB;")?;
+        writeln!(file, "  graph [overlap=false, splines=true];")?;
+        writeln!(file, "  node [shape=box, style=rounded];")?;
+
+        for dim in 0..=self.dim {
+            writeln!(file, "  subgraph cluster_dim_{dim} {{")?;
+            writeln!(file, "    color=\"#cccccc\";")?;
+            for node in &self.entities[dim as usize] {
+                let id = Self::node_id(node.tag);
+                writeln!(
+                    file,
+                    "    \"{id}\" [label=\"({}, {})\"];",
+                    node.tag.0, node.tag.1
+                )?;
+            }
+            writeln!(file, "  }}")?;
+        }
+
+        for dim in 1..=self.dim {
+            for node in &self.entities[dim as usize] {
+                let src = Self::node_id(node.tag);
+                for &child in &node.children {
+                    if self.get((dim - 1, child)).is_some() {
+                        let dst = Self::node_id((dim - 1, child));
+                        writeln!(file, "  \"{src}\" -> \"{dst}\";")?;
+                    }
+                }
+            }
+        }
+
+        writeln!(file, "}}")?;
+        Ok(())
+    }
+
+    /// Save the topology as an interactive HTML graph.
+    ///
+    /// Clicking a node highlights all its ancestors and descendants (transitively).
+    pub fn to_html(&self, fname: &str) -> Result<()> {
+        let mut nodes = Vec::new();
+        let mut edges = Vec::new();
+
+        for dim in 0..=self.dim {
+            for node in &self.entities[dim as usize] {
+                nodes.push(serde_json::json!({
+                        "key": format!("{}:{}", node.tag.0, node.tag.1),
+                        "dim": node.tag.0,
+                        "tag": node.tag.1,
+                        "label": format!("({}, {})", node.tag.0, node.tag.1),
+                }));
+                if dim > 0 {
+                    for &child in &node.children {
+                        if self.get((dim - 1, child)).is_some() {
+                            edges.push(serde_json::json!({
+                                    "source": format!("{}:{}", node.tag.0, node.tag.1),
+                                    "target": format!("{}:{}", dim - 1, child),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let payload = serde_json::json!({
+                "maxDim": self.dim,
+                "nodes": nodes,
+                "edges": edges,
+        });
+        let payload = serde_json::to_string(&payload).unwrap();
+        let template = include_str!("topo.html");
+        let (prefix, suffix) = template.split_once("__TOPOLOGY_PAYLOAD__").unwrap();
+        let html = format!("{prefix}{payload}{suffix}");
+
+        let mut file = File::create(fname)?;
+        file.write_all(html.as_bytes())?;
+        Ok(())
+    }
+
     /// Return the number of tags for the given dimension
     #[must_use]
     pub fn ntags(&self, dim: Dim) -> usize {
@@ -1135,6 +1221,39 @@ mod tests {
             .copied()
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(p3, [2, 4].into_iter().collect());
+    }
+
+    #[test]
+    fn test_to_dot_and_to_html() {
+        let mut t = Topology::new(2);
+        t.insert((2, 1), []);
+        t.insert((1, 1), [1]);
+        t.insert((1, 2), [1]);
+        t.insert((0, 1), [1]);
+        t.insert((0, 2), [1, 2]);
+
+        let tmp = std::env::temp_dir();
+        let dot = tmp.join(format!("tucanos_topology_{}.dot", std::process::id()));
+        let html = tmp.join(format!("tucanos_topology_{}.html", std::process::id()));
+
+        t.to_dot(dot.to_str().unwrap()).unwrap();
+        t.to_html(html.to_str().unwrap()).unwrap();
+
+        let dot_s = std::fs::read_to_string(&dot).unwrap();
+        assert!(dot_s.contains("digraph topology"), "{dot_s}");
+        assert!(dot_s.contains("cluster_dim_2"), "{dot_s}");
+        assert!(dot_s.contains("->"), "{dot_s}");
+
+        let html_s = std::fs::read_to_string(&html).unwrap();
+        assert!(
+            html_s.contains("highlight all ancestors and descendants"),
+            "{html_s}"
+        );
+        assert!(html_s.contains("const data ="), "{html_s}");
+        assert!(html_s.contains("closure(selected"), "{html_s}");
+
+        let _ = std::fs::remove_file(dot);
+        let _ = std::fs::remove_file(html);
     }
 
     #[test]
