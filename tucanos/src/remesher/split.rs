@@ -103,6 +103,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
         edge_center: tmesh::Vertex<D>,
     ) -> bool {
         let mut cavity_extension_ok = false;
+        let n = cavity.n_elems();
         trace_if!(dbg, "Cavity extension {edg:?} - {edge_center:?}");
         for _ in 0..params.max_extensions {
             let mut tmp = Vec::new();
@@ -111,7 +112,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
                 let gf = self.gface(&f);
                 let ge = C::GEOM::from_vert_and_face(&edge_center, &gf);
                 if ge.vol() <= 0.0 {
-                    trace_if!(dbg, "f = {gf:?}, vol < 0");
+                    trace_if!(dbg, "f = {f:?}, vol < 0");
                     tmp.push((face, tag));
                 }
             }
@@ -135,6 +136,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
             }
             trace_if!(dbg, "extended by {} elems", tmp.len());
         }
+        trace_if!(dbg, "Extension OK from {n} to {} elems", cavity.n_elems());
         cavity_extension_ok
     }
 
