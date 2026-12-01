@@ -104,14 +104,24 @@ pub trait Geometry<const D: usize>: Send + Sync {
             d if d == D => mesh
                 .gfaces()
                 .zip(mesh.ftags())
-                .filter(|&(_, tag)| tag > 0)
-                .map(|(gf, tag)| angle(gf.center(), gf.normal(None).normalize(), tag))
+                .map(|(gf, tag)| {
+                    if tag > 0 {
+                        angle(gf.center(), gf.normal(None).normalize(), tag)
+                    } else {
+                        0.0
+                    }
+                })
                 .collect(),
             d if d == D - 1 => mesh
                 .gelems()
                 .zip(mesh.etags())
-                .filter(|&(_, tag)| tag > 0)
-                .map(|(gf, tag)| angle(gf.center(), gf.normal(None).normalize(), tag))
+                .map(|(gf, tag)| {
+                    if tag > 0 {
+                        angle(gf.center(), gf.normal(None).normalize(), tag)
+                    } else {
+                        0.0
+                    }
+                })
                 .collect(),
             _ => unreachable!(
                 "expected mesh dimension {D} or {}, got {}",
