@@ -295,21 +295,31 @@ mod tests {
         best
     }
 
-    #[test]
-    #[ignore = "benchmark: run with --release -- --ignored --nocapture"]
-    fn test_all_faces_par_speedup_64x64x64() {
-        let mesh = box_mesh::<Mesh3d>(1.0, 64, 1.0, 64, 1.0, 64);
-        assert_eq!(mesh.n_verts(), 64 * 64 * 64);
+    fn bench_all_faces_par(n: usize) {
+        let mesh = box_mesh::<Mesh3d>(1.0, n, 1.0, n, 1.0, n);
+        assert_eq!(mesh.n_verts(), n * n * n);
 
         let serial = best_time(|| mesh.all_faces().len());
         let parallel = best_time(|| mesh.all_faces_par().len());
         let speedup = serial.as_secs_f64() / parallel.as_secs_f64();
 
         println!(
-            "all_faces 64x64x64: serial={serial:?}, parallel={parallel:?}, \
+            "all_faces {n}x{n}x{n}: serial={serial:?}, parallel={parallel:?}, \
              speedup={speedup:.2}x, rayon_threads={}",
             rayon::current_num_threads()
         );
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+    fn test_all_faces_par_speedup_64x64x64() {
+        bench_all_faces_par(64);
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+    fn test_all_faces_par_speedup_128x128x128() {
+        bench_all_faces_par(128);
     }
 
     #[test]
