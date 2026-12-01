@@ -250,7 +250,6 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
             if n == local_i0 || n == local_i1 {
                 continue;
             }
-
             if let Some(min_quality) = ctx.evaluate_vertex(n, q_ref) {
                 q_ref = min_quality;
                 vx = Some(n);

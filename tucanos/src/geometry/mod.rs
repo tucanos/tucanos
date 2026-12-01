@@ -68,9 +68,9 @@ pub trait Geometry<const D: usize>: Send + Sync {
 
     /// Compute the cosine of the maximum angle between face normals and geometry normals.
     fn max_normal_angle_cos<M: Mesh<D>>(&self, mesh: &M) -> f64 {
-        let mut min_cos = 1_f64;
+        let mut max_angle_cos = 1_f64;
         let mut update = |c, n, tag| {
-            min_cos = min_cos.min(self.cos_angle(&c, &n, &((D - 1) as Dim, tag)));
+            max_angle_cos = max_angle_cos.min(self.cos_angle(&c, &n, &((D - 1) as Dim, tag)));
         };
 
         if M::C::DIM == D {
@@ -87,7 +87,7 @@ pub trait Geometry<const D: usize>: Send + Sync {
             unreachable!("Unsupported simplex dimension: {} for D = {D}", M::C::DIM);
         }
 
-        min_cos.clamp(-1., 1.)
+        max_angle_cos.clamp(-1., 1.)
     }
 
     /// Compute the angle (in degrees) between the mesh face normals and the geometry normals

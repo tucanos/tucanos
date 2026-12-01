@@ -859,14 +859,14 @@ impl<'a, const D: usize, C: Simplex, M: Metric<D>> FilledCavity<'a, D, C, M> {
     ///
     /// * `topo` - The mesh topology structure.
     /// * `geom` - The geometric data provider.
-    /// * `min_cos` - The minimum allowable cosine of the angle between the mesh normal
-    ///   and the geometry normal (i.e., `cos(max_angle)`).
+    /// * `max_angle_cos` - The cosine of the maximum allowable angle between the mesh
+    ///   normal and the geometry normal.
     ///
     /// # Returns
     ///
-    /// Returns `true` if all checked normals have a cosine greater than to `min_cos`, and
-    /// `false` if any normal falls below `min_cos`.
-    pub fn check_normals<G>(&self, topo: &Topology, geom: &G, min_cos: f64) -> bool
+    /// Returns `true` if all checked normals have a cosine greater than or equal to
+    /// `max_angle_cos`, and `false` if any normal falls below it.
+    pub fn check_normals<G>(&self, topo: &Topology, geom: &G, max_angle_cos: f64) -> bool
     where
         G: Geometry<D>,
     {
@@ -877,7 +877,7 @@ impl<'a, const D: usize, C: Simplex, M: Metric<D>> FilledCavity<'a, D, C, M> {
                 let ge = C::GEOM::from_vert_and_face(&p0, &gf);
                 let center = ge.center();
                 let normal = ge.normal(None).normalize();
-                if geom.cos_angle(&center, &normal, &(C::DIM as Dim, tag)) < min_cos {
+                if geom.cos_angle(&center, &normal, &(C::DIM as Dim, tag)) < max_angle_cos {
                     return false;
                 }
             }
@@ -905,7 +905,7 @@ impl<'a, const D: usize, C: Simplex, M: Metric<D>> FilledCavity<'a, D, C, M> {
             if s {
                 normal = -normal;
             }
-            if geom.cos_angle(&center, &normal, &(C::DIM as Dim - 1, tag)) < min_cos {
+            if geom.cos_angle(&center, &normal, &(C::DIM as Dim - 1, tag)) < max_angle_cos {
                 return false;
             }
         }
