@@ -215,7 +215,11 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
         };
         let q_min = q_min.min(cavity.q_min * min_q_rel);
         trace_if!(dbg, "using q_min = {q_min:.2e}");
-        let l_min = l_min.min(cavity.l_min * params.min_l_rel);
+        let l_min = if params.min_l_rel < f64::INFINITY {
+            l_min.min(cavity.min_max_edge_len().0 * params.min_l_rel)
+        } else {
+            l_min
+        };
         let status = filled_cavity.check(l_min, f64::MAX, q_min);
         trace_if!(
             dbg,

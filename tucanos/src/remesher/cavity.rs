@@ -64,10 +64,6 @@ pub(super) struct Cavity<const D: usize, C: Simplex, M: Metric<D>> {
     pub(super) seed: Seed,
     /// Minimum element quality in the cavity
     pub(super) q_min: f64,
-    /// Minimum edge length
-    pub(super) l_min: f64,
-    /// Maximum edge length
-    pub(super) l_max: f64,
 }
 
 impl<const D: usize, C: Simplex, M: Metric<D>> Default for Cavity<D, C, M> {
@@ -87,8 +83,6 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Default for Cavity<D, C, M> {
             tagged_bdys_flg: Vec::new(),
             seed: Seed::No,
             q_min: -1.0,
-            l_min: -1.0,
-            l_max: f64::MAX,
         }
     }
 }
@@ -108,8 +102,6 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Cavity<D, C, M> {
         self.tagged_bdys_flg.clear();
         self.seed = Seed::No;
         self.q_min = -1.0;
-        self.l_min = -1.0;
-        self.l_max = f64::MAX;
     }
 
     /// Get the local vertex index from a global vertex index
@@ -203,29 +195,35 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Cavity<D, C, M> {
                 self.tags.push(pt.1);
             }
         }
-        for i_edg in 0..C::N_EDGES {
-            let edg = local.edge(i_edg);
-            let l = M::edge_length(
-                &self.points[edg.get(0)],
-                &self.metrics[edg.get(0)],
-                &self.points[edg.get(1)],
-                &self.metrics[edg.get(1)],
-            );
-            self.l_min = self.l_min.min(l);
-            self.l_max = self.l_max.max(l);
-        }
         self.elems.push(local);
         self.etags.push(e.tag);
 
         local
     }
 
+    /// Return the length of the shortest and longest edge in this cavity
+    pub fn min_max_edge_len(&self) -> (f64, f64) {
+        let (mut l_min, mut l_max) = (f64::MAX, 0_f64);
+        for local in &self.elems {
+            for i_edg in 0..C::N_EDGES {
+                let edg = local.edge(i_edg);
+                let l = M::edge_length(
+                    &self.points[edg.get(0)],
+                    &self.metrics[edg.get(0)],
+                    &self.points[edg.get(1)],
+                    &self.metrics[edg.get(1)],
+                );
+                l_min = l_min.min(l);
+                l_max = l_max.max(l);
+            }
+        }
+        (l_min, l_max)
+    }
+
     /// Build the local cavity from a list of elements
     fn compute(&mut self, r: &Remesher<D, C, M>, global_elems: &[usize], x: Seed) {
         self.clear();
         self.q_min = f64::INFINITY;
-        self.l_min = f64::INFINITY;
-        self.l_max = 0.0;
 
         // Compute local2global & get the elements
         for i_global in global_elems.iter().copied() {
