@@ -30,8 +30,8 @@ pub struct CollapseParams {
     pub min_q_rel: f64,
     /// Constraint the quality of the newly created elements to be > collapse_min_q_abs during collapse
     pub min_q_abs: f64,
-    /// Max angle between the normals of the new faces and the geometry (in degrees)
-    pub max_angle: f64,
+    /// Min. cosine of the angle between the normals of the new faces and the geometry
+    pub max_angle_cos: f64,
 }
 
 impl Default for CollapseParams {
@@ -43,7 +43,7 @@ impl Default for CollapseParams {
             max_l_abs: 1.5 * f64::sqrt(2.0),
             min_q_rel: 1.0,
             min_q_abs: 0.5,
-            max_angle: 25.0,
+            max_angle_cos: libm::cos(25.0_f64.to_radians()),
         }
     }
 }
@@ -101,8 +101,8 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
     /// - no edge larger than
     ///   max(params.max_l_abs, params.max_l_rel * max(l))
     ///   is created
-    /// - no new boundary face is created if its normal forms an angle > than
-    ///   params.max_angle with the normal of the geometry at the face center
+    /// - no new boundary face is created if the cosine between its normal and the
+    ///   geometry normal at the face center is < `params.max_angle_cos`
     /// - no element with a quality lower than
     ///   min(params.min_q_abs, params.min_q_rel * min(q))
     ///   is created
@@ -124,7 +124,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
 
         let mut n_iter = 0;
         let mut cavity = Cavity::default();
-        let min_cosine = libm::cos(params.max_angle.to_radians());
+        let min_cosine = params.max_angle_cos;
         loop {
             n_iter += 1;
 

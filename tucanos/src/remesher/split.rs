@@ -34,8 +34,8 @@ pub struct SplitParams {
     pub min_q_abs: f64,
     /// Max # of cavity extensions
     pub max_extensions: usize,
-    /// Max angle between the normals of the new faces and the geometry (in degrees)
-    pub max_angle: f64,
+    /// Min. cosine of the angle between the normals of the new faces and the geometry
+    pub max_angle_cos: f64,
 }
 
 impl Default for SplitParams {
@@ -49,7 +49,7 @@ impl Default for SplitParams {
             min_q_rel_bdy: 0.5,
             min_q_abs: 0.3,
             max_extensions: 20,
-            max_angle: 25.0,
+            max_angle_cos: libm::cos(25.0_f64.to_radians()),
         }
     }
 }
@@ -201,7 +201,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
             return Ok(());
         };
 
-        let min_cosine = libm::cos(params.max_angle.to_radians());
+        let min_cosine = params.max_angle_cos;
         let l_min = params.min_l_abs;
         let q_min = params.min_q_abs;
         let ftype = FilledCavityType::EdgeCenter((local_edg, edge_center, new_metric));
