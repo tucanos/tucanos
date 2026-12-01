@@ -124,7 +124,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
 
         let mut n_iter = 0;
         let mut cavity = Cavity::default();
-        let min_cosine = params.max_angle_cos;
+        let max_angle_cos = params.max_angle_cos;
         loop {
             n_iter += 1;
 
@@ -187,7 +187,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
                         continue;
                     }
 
-                    if !filled_cavity.check_normals(&self.topo, geom, min_cosine) {
+                    if !filled_cavity.check_normals(&self.topo, geom, max_angle_cos) {
                         trace_if!(
                             dbg,
                             "Cannot collapse, would create a non smooth surface on tag {tag:?}"

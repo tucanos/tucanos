@@ -201,7 +201,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
             return Ok(());
         };
 
-        let min_cosine = params.max_angle_cos;
+        let max_angle_cos = params.max_angle_cos;
         let l_min = params.min_l_abs;
         let q_min = params.min_q_abs;
         let ftype = FilledCavityType::EdgeCenter((local_edg, edge_center, new_metric));
@@ -223,7 +223,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
         );
         match status {
             CavityCheckStatus::Ok(_) => {
-                if filled_cavity.check_normals(&self.topo, geom, min_cosine) {
+                if filled_cavity.check_normals(&self.topo, geom, max_angle_cos) {
                     trace_if!(dbg, "Edge split");
                     self.edge_split(
                         edg,
@@ -247,7 +247,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
                     let filled_cavity = FilledCavity::new(cavity, ftype);
                     let status = filled_cavity.check(l_min, f64::MAX, q_min);
                     if let CavityCheckStatus::Ok(_) = status {
-                        if filled_cavity.check_normals(&self.topo, geom, min_cosine) {
+                        if filled_cavity.check_normals(&self.topo, geom, max_angle_cos) {
                             trace_if!(dbg, "Edge split");
                             self.edge_split(
                                 edg,
