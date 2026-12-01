@@ -380,6 +380,78 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         res
     }
 
+    /// Parallel version of [`Mesh::all_faces`].
+    ///
+    /// The returned connectivity is identical to the one returned by
+    /// [`Mesh::all_faces`]. Face indices are contiguous but their order is not
+    /// guaranteed to match the sequential implementation.
+    #[must_use]
+    fn all_faces_par(&self) -> FaceConnectivity<<Self::C as Simplex>::FACE> {
+        // Avoid creating many small local maps: merging them dominates the
+        // computation. Two tasks per thread leaves the scheduler some slack while
+        // keeping the number of maps small.
+        let min_len = self
+            .n_elems()
+            .div_ceil(2 * rayon::current_num_threads())
+            .max(1);
+        let local_capacity = min_len * <Self::C as Simplex>::N_FACES;
+
+        let mut locals = self
+            .par_elems()
+            .enumerate()
+            .with_min_len(min_len)
+            .fold(
+                || {
+                    (
+                        usize::MAX,
+                        FaceConnectivity::with_capacity_and_hasher(local_capacity, FxBuildHasher),
+                    )
+                },
+                |(mut min_elem, mut faces): (
+                    usize,
+                    FaceConnectivity<<Self::C as Simplex>::FACE>,
+                ),
+                 (i_elem, elem)| {
+                    min_elem = min_elem.min(i_elem);
+                    for f in elem.faces() {
+                        let key = f.sorted();
+                        if let Some((_, ids)) = faces.get_mut(&key) {
+                            ids.push(i_elem);
+                        } else {
+                            let i_face = faces.len();
+                            faces.insert(key, (i_face, twovec::Vec::with_single(i_elem)));
+                        }
+                    }
+                    (min_elem, faces)
+                },
+            )
+            .collect::<Vec<_>>();
+
+        // Merging the local maps in element order keeps the element ids of each
+        // face sorted.
+        locals.sort_unstable_by_key(|(min_elem, _)| *min_elem);
+        let approx_n_faces = 2 * self.n_elems() + self.n_verts();
+        let mut res: FaceConnectivity<<Self::C as Simplex>::FACE> =
+            FxHashMap::with_capacity_and_hasher(approx_n_faces, FxBuildHasher);
+        for (_, faces) in locals {
+            for (face, (_, ids)) in faces {
+                let i_face = res.len();
+                match res.entry(face) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        let (_, res_ids) = entry.get_mut();
+                        for id in ids {
+                            res_ids.push(id);
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert((i_face, ids));
+                    }
+                }
+            }
+        }
+        res
+    }
+
     /// Compute element pairs corresponding to all the internal faces (for partitioning)
     fn element_pairs(&self, faces: &FaceConnectivity<<Self::C as Simplex>::FACE>) -> CSRGraph {
         let mut e2e = Vec::with_capacity(2 * faces.len());

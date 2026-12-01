@@ -246,7 +246,10 @@ mod tests {
     };
     use rayon::iter::ParallelIterator;
     use rustc_hash::FxHashSet;
-    use std::f64::consts::PI;
+    use std::{
+        f64::consts::PI,
+        time::{Duration, Instant},
+    };
 
     #[test]
     fn test_box() {
@@ -257,6 +260,56 @@ mod tests {
 
         let vol = msh.gelems().map(|ge| ge.vol()).sum::<f64>();
         assert_delta!(vol, 1.0, 1e-12);
+    }
+
+    #[test]
+    fn test_all_faces_par_matches_serial() {
+        let mesh = box_mesh::<Mesh3d>(1.0, 10, 1.0, 10, 1.0, 10);
+
+        let serial = mesh.all_faces();
+        let parallel = mesh.all_faces_par();
+
+        assert_eq!(serial.len(), parallel.len());
+        let mut indices = parallel
+            .values()
+            .map(|(i_face, _)| *i_face)
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        assert_eq!(indices, (0..parallel.len()).collect::<Vec<_>>());
+        for (face, (_, ids)) in &serial {
+            let (_, par_ids) = parallel.get(face).unwrap();
+            assert_eq!(ids.len(), par_ids.len());
+            assert!(ids.iter().zip(par_ids.iter()).all(|(a, b)| a == b));
+        }
+    }
+
+    fn best_time(mut f: impl FnMut() -> usize) -> Duration {
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let start = Instant::now();
+            let n_faces = std::hint::black_box(f());
+            let elapsed = start.elapsed();
+            assert!(n_faces > 0);
+            best = best.min(elapsed);
+        }
+        best
+    }
+
+    #[test]
+    #[ignore = "benchmark: run with --release -- --ignored --nocapture"]
+    fn test_all_faces_par_speedup_64x64x64() {
+        let mesh = box_mesh::<Mesh3d>(1.0, 64, 1.0, 64, 1.0, 64);
+        assert_eq!(mesh.n_verts(), 64 * 64 * 64);
+
+        let serial = best_time(|| mesh.all_faces().len());
+        let parallel = best_time(|| mesh.all_faces_par().len());
+        let speedup = serial.as_secs_f64() / parallel.as_secs_f64();
+
+        println!(
+            "all_faces 64x64x64: serial={serial:?}, parallel={parallel:?}, \
+             speedup={speedup:.2}x, rayon_threads={}",
+            rayon::current_num_threads()
+        );
     }
 
     #[test]

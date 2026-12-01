@@ -1,0 +1,42 @@
+name: All faces benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - bench/all-faces-parallel
+
+env:
+  CARGO_TERM_COLOR: always
+  RAYON_NUM_THREADS: 4
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        lfs: false
+    - name: Show runner
+      run: |
+        nproc
+        lscpu | grep -E 'Model name|CPU\(s\)|Thread|Core|Socket' || true
+    - id: toolchain
+      uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: stable
+    - run: rustup override set ${{steps.toolchain.outputs.name}}
+    - name: Rust cache
+      uses: actions/cache@v6
+      with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-stable-${{ hashFiles('**/Cargo.toml', '**/rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-stable-
+    - name: Run all_faces benchmark
+      run: cargo test -p tmesh --release test_all_faces_par_speedup_64x64x64 -- --ignored --nocapture
