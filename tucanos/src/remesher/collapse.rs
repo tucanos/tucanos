@@ -198,7 +198,11 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
                     // proposition 1?
                     // lower the min quality threshold if the min quality in the cavity increases
                     let q_min = q_min.min(params.min_q_rel * cavity.q_min);
-                    let l_max = l_max.max(params.max_l_rel * cavity.l_max);
+                    let l_max = if params.max_l_rel > 0. {
+                        l_max.max(params.max_l_rel * cavity.min_max_edge_len().1)
+                    } else {
+                        l_max
+                    };
                     let status = filled_cavity.check(0.0, l_max, q_min);
                     if let CavityCheckStatus::Ok(_) = status {
                         trace_if!(dbg, "Collapse edge");
