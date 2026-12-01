@@ -138,22 +138,18 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
         cavity_extension_ok
     }
 
-    /// Attempts to split a single edge
-    fn try_split<G: Geometry<D>>(
-        &mut self,
+    /// Initializes the cavity for `edg`, computes and projects the split point,
+    /// and returns `None` if the edge was removed or lies on a fixed boundary.
+    fn init_split_cavity<G: Geometry<D>>(
+        &self,
         dbg: bool,
         edg: Edge<usize>,
-        params: &SplitParams,
         geom: &G,
         cavity: &mut Cavity<D, C, M>,
-        num_ops: &mut NumSplitOps,
-    ) -> Result<()> {
-        let min_cosine = libm::cos(params.max_angle.to_radians());
-        let l_min = params.min_l_abs;
-        let q_min = params.min_q_abs;
+    ) -> Option<(Edge<usize>, tmesh::Vertex<D>, M, crate::TopoTag)> {
         if !self.edges.contains_key(&edg) {
             trace_if!(dbg, "Edge has been removed");
-            return Ok(());
+            return None;
         }
         cavity.init_from_edge(edg, self);
         // TODO: move to Cavity?
@@ -174,7 +170,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
         // tag < 0 on fixed boundaries
         if edge_tag.1 < 0 {
             trace_if!(dbg, "Cannot split: fixed boundary");
-            return Ok(());
+            return None;
         }
 
         // projection if needed
@@ -184,6 +180,28 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
             trace_if!(dbg, "projected edge center : {edge_center:?}");
         }
 
+        Some((local_edg, edge_center, new_metric, edge_tag))
+    }
+
+    /// Attempts to split a single edge
+    fn try_split<G: Geometry<D>>(
+        &mut self,
+        dbg: bool,
+        edg: Edge<usize>,
+        params: &SplitParams,
+        geom: &G,
+        cavity: &mut Cavity<D, C, M>,
+        num_ops: &mut NumSplitOps,
+    ) -> Result<()> {
+        let Some((local_edg, edge_center, new_metric, edge_tag)) =
+            self.init_split_cavity(dbg, edg, geom, cavity)
+        else {
+            return Ok(());
+        };
+
+        let min_cosine = libm::cos(params.max_angle.to_radians());
+        let l_min = params.min_l_abs;
+        let q_min = params.min_q_abs;
         let ftype = FilledCavityType::EdgeCenter((local_edg, edge_center, new_metric));
         let filled_cavity = FilledCavity::new(cavity, ftype);
 

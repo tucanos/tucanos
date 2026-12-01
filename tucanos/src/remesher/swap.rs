@@ -62,6 +62,69 @@ impl Default for SwapParams {
     }
 }
 
+struct SwapContext<'a, const D: usize, C: Simplex, M: Metric<D>, G: Geometry<D>> {
+    remesher: &'a Remesher<D, C, M>,
+    cavity: &'a Cavity<D, C, M>,
+    geom: &'a G,
+    l_min: f64,
+    l_max: f64,
+    min_cosine: f64,
+    edge_tag: crate::TopoTag,
+    dbg: bool,
+}
+
+impl<const D: usize, C: Simplex, M: Metric<D>, G: Geometry<D>> SwapContext<'_, D, C, M, G> {
+    fn evaluate_vertex(&self, n: usize, q_ref: f64) -> Option<f64> {
+        let dbg = self.dbg;
+        // Check topological compatibility with the target edge
+        if self
+            .remesher
+            .topo
+            .parent(self.edge_tag, self.cavity.tags[n])
+            != Some(self.edge_tag)
+        {
+            trace_if!(dbg, "Cannot swap, incompatible geometry");
+            return None;
+        }
+
+        // too difficult otherwise!
+        if !self.cavity.tagged_faces.is_empty() {
+            assert_eq!(self.cavity.tagged_faces.len(), 2);
+            if !self.cavity.tagged_faces().any(|(f, _)| f.contains(n)) {
+                return None;
+            }
+        }
+
+        let filled_cavity = FilledCavity::new(self.cavity, FilledCavityType::ExistingVertex(n));
+        if filled_cavity.is_same() {
+            return None;
+        }
+
+        if !filled_cavity.check_topo(self.remesher) {
+            trace_if!(dbg, "Cannot swap, would create an invalid topo");
+            return None;
+        }
+
+        if !filled_cavity.check_normals(&self.remesher.topo, self.geom, self.min_cosine) {
+            trace_if!(dbg, "Cannot swap, would create a non smooth surface");
+            return None;
+        }
+
+        let (l_min, l_max) = (self.l_min, self.l_max);
+        let status = filled_cavity.check(l_min, l_max, q_ref);
+        trace_if!(
+            dbg,
+            "status = {status:?}, l_min = {l_min:.2e}, l_max = {l_max:.2e}, q_min = {q_ref:.2e}"
+        );
+        if let CavityCheckStatus::Ok(min_quality) = status {
+            trace_if!(self.dbg, "Can swap from {n}: {min_quality} > {q_ref}");
+            Some(min_quality)
+        } else {
+            None
+        }
+    }
+}
+
 impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
     fn perform_swap(
         &mut self,
@@ -173,54 +236,22 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
             trace_if!(dbg, "Cannot swap: tag");
             return TrySwapResult::CouldNotSwap;
         }
-
+        let ctx = SwapContext {
+            remesher: self,
+            cavity,
+            geom,
+            l_min,
+            l_max,
+            min_cosine,
+            edge_tag,
+            dbg,
+        };
         for n in 0..cavity.n_verts() {
             if n == local_i0 || n == local_i1 {
                 continue;
             }
 
-            // check topo
-            let ptag = self.topo.parent(edge_tag, cavity.tags[n]);
-            if ptag.is_none() {
-                trace_if!(dbg, "Cannot swap, incompatible geometry");
-                continue;
-            }
-            let ptag = ptag.unwrap();
-            if ptag.0 != edge_tag.0 || ptag.1 != edge_tag.1 {
-                trace_if!(dbg, "Cannot swap, incompatible geometry");
-                continue;
-            }
-
-            // too difficult otherwise!
-            if !cavity.tagged_faces.is_empty() {
-                assert_eq!(cavity.tagged_faces.len(), 2);
-                if !cavity.tagged_faces().any(|(f, _)| f.contains(n)) {
-                    continue;
-                }
-            }
-
-            let filled_cavity = FilledCavity::new(cavity, FilledCavityType::ExistingVertex(n));
-            if filled_cavity.is_same() {
-                continue;
-            }
-
-            if !filled_cavity.check_topo(self) {
-                trace_if!(dbg, "Cannot swap, would create an invalid topo");
-                continue;
-            }
-
-            if !filled_cavity.check_normals(&self.topo, geom, min_cosine) {
-                trace_if!(dbg, "Cannot swap, would create a non smooth surface");
-                continue;
-            }
-
-            let status = filled_cavity.check(l_min, l_max, q_ref);
-            trace_if!(
-                dbg,
-                "status = {status:?}, l_min = {l_min:.2e}, l_max = {l_max:.2e}, q_min = {q_ref:.2e}"
-            );
-            if let CavityCheckStatus::Ok(min_quality) = status {
-                trace_if!(dbg, "Can swap from {n}: {min_quality} > {q_ref}");
+            if let Some(min_quality) = ctx.evaluate_vertex(n, q_ref) {
                 q_ref = min_quality;
                 vx = Some(n);
             }
