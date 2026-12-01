@@ -18,7 +18,7 @@ tmesh = {path = "../tmesh"}
 libm.workspace = true
 
 [dev-dependencies]
-clap = { version = "=4.6.7", features = ["derive"] }
+clap = { version = "=4.6.10", features = ["derive"] }
 
 [features]
 32bit-tags = ["tmesh/32bit-tags"]
