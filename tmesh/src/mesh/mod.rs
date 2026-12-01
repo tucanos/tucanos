@@ -30,7 +30,9 @@ use log::{debug, warn};
 use minimeshb::{reader::MeshbReader, writer::MeshbWriter};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rayon::{
-    prelude::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator},
+    prelude::{
+        IndexedParallelIterator, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator,
+    },
     slice::ParallelSliceMut,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
@@ -159,7 +161,148 @@ fn meshb_elems<E: Simplex, const N: usize>(
 }
 
 pub type FixedTags = (FxHashMap<Tag, Tag>, FxHashMap<Tag, twovec::Vec<Tag>>);
-pub type FaceConnectivity<S> = FxHashMap<S, (usize, twovec::Vec<usize>)>;
+/// Face connectivity map: face -> (face index, element ids).
+///
+/// Backed by hash-partitioned buckets so parallel construction can merge
+/// disjoint key sets without a serial union.
+pub struct FaceConnectivity<S: Simplex> {
+    buckets: Vec<FxHashMap<S, (usize, twovec::Vec<usize>)>>,
+    mask: usize,
+}
+
+impl<S: Simplex> Default for FaceConnectivity<S> {
+    fn default() -> Self {
+        Self::with_capacity_and_hasher(0, FxBuildHasher)
+    }
+}
+
+impl<S: Simplex> FaceConnectivity<S> {
+    fn bucket_index(&self, key: &S) -> usize {
+        let mut h = FxHasher::default();
+        key.hash(&mut h);
+        (h.finish() as usize) & self.mask
+    }
+
+    #[must_use]
+    pub fn with_capacity_and_hasher(capacity: usize, _hasher: FxBuildHasher) -> Self {
+        Self {
+            buckets: vec![FxHashMap::with_capacity_and_hasher(capacity, FxBuildHasher)],
+            mask: 0,
+        }
+    }
+
+    fn with_buckets(buckets: Vec<FxHashMap<S, (usize, twovec::Vec<usize>)>>) -> Self {
+        debug_assert!(buckets.len().is_power_of_two());
+        let mask = buckets.len() - 1;
+        Self { buckets, mask }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.buckets.iter().map(FxHashMap::len).sum()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.buckets.iter().all(FxHashMap::is_empty)
+    }
+
+    #[must_use]
+    pub fn get(&self, key: &S) -> Option<&(usize, twovec::Vec<usize>)> {
+        self.buckets[self.bucket_index(key)].get(key)
+    }
+
+    pub fn get_mut(&mut self, key: &S) -> Option<&mut (usize, twovec::Vec<usize>)> {
+        let b = self.bucket_index(key);
+        self.buckets[b].get_mut(key)
+    }
+
+    #[must_use]
+    pub fn contains_key(&self, key: &S) -> bool {
+        self.buckets[self.bucket_index(key)].contains_key(key)
+    }
+
+    pub fn insert(
+        &mut self,
+        key: S,
+        value: (usize, twovec::Vec<usize>),
+    ) -> Option<(usize, twovec::Vec<usize>)> {
+        let b = self.bucket_index(&key);
+        self.buckets[b].insert(key, value)
+    }
+
+    pub fn entry(
+        &mut self,
+        key: S,
+    ) -> std::collections::hash_map::Entry<'_, S, (usize, twovec::Vec<usize>)> {
+        let b = self.bucket_index(&key);
+        self.buckets[b].entry(key)
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        if self.buckets.len() == 1 {
+            self.buckets[0].reserve(additional);
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&S, &(usize, twovec::Vec<usize>))> + '_ {
+        self.buckets.iter().flat_map(FxHashMap::iter)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &(usize, twovec::Vec<usize>)> + '_ {
+        self.buckets.iter().flat_map(FxHashMap::values)
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut (usize, twovec::Vec<usize>)> + '_ {
+        self.buckets.iter_mut().flat_map(FxHashMap::values_mut)
+    }
+}
+
+impl<S: Simplex> IntoIterator for FaceConnectivity<S> {
+    type Item = (S, (usize, twovec::Vec<usize>));
+    type IntoIter = std::iter::FlatMap<
+        std::vec::IntoIter<FxHashMap<S, (usize, twovec::Vec<usize>)>>,
+        FxHashMap<S, (usize, twovec::Vec<usize>)>,
+        fn(FxHashMap<S, (usize, twovec::Vec<usize>)>) -> FxHashMap<S, (usize, twovec::Vec<usize>)>,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        const fn identity<S: Simplex>(
+            m: FxHashMap<S, (usize, twovec::Vec<usize>)>,
+        ) -> FxHashMap<S, (usize, twovec::Vec<usize>)> {
+            m
+        }
+        self.buckets.into_iter().flat_map(identity::<S>)
+    }
+}
+
+impl<'a, S: Simplex> IntoIterator for &'a FaceConnectivity<S> {
+    type Item = (&'a S, &'a (usize, twovec::Vec<usize>));
+    type IntoIter = std::iter::FlatMap<
+        std::slice::Iter<'a, FxHashMap<S, (usize, twovec::Vec<usize>)>>,
+        std::collections::hash_map::Iter<'a, S, (usize, twovec::Vec<usize>)>,
+        fn(
+            &'a FxHashMap<S, (usize, twovec::Vec<usize>)>,
+        ) -> std::collections::hash_map::Iter<'a, S, (usize, twovec::Vec<usize>)>,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        fn iter_fn<S: Simplex>(
+            m: &FxHashMap<S, (usize, twovec::Vec<usize>)>,
+        ) -> std::collections::hash_map::Iter<'_, S, (usize, twovec::Vec<usize>)> {
+            m.iter()
+        }
+        self.buckets.iter().flat_map(iter_fn::<S>)
+    }
+}
+
+impl<S: Simplex> std::ops::Index<&S> for FaceConnectivity<S> {
+    type Output = (usize, twovec::Vec<usize>);
+
+    fn index(&self, key: &S) -> &Self::Output {
+        self.get(key).expect("face not found in FaceConnectivity")
+    }
+}
 
 /// Build the face connectivity of the elements `start..end` of `mesh` into a local
 /// map whose face indices are local to that range.
@@ -188,26 +331,6 @@ where
         }
     }
     faces
-}
-
-/// Merge `src` into `dst`, keeping the element ids of every face sorted.
-/// Both maps come from contiguous, ordered element ranges and `src` contains
-/// elements after `dst`.
-fn merge_faces_into<F: Simplex>(dst: &mut FaceConnectivity<F>, src: FaceConnectivity<F>) {
-    for (face, (_, ids)) in src {
-        let i_face = dst.len();
-        match dst.entry(face) {
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                let (_, dst_ids) = entry.get_mut();
-                for id in ids {
-                    dst_ids.push(id);
-                }
-            }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert((i_face, ids));
-            }
-        }
-    }
 }
 
 /// D-dimensional simplex mesh
@@ -416,8 +539,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     /// * `elements`: The indices of the elements containing the face.
     fn all_faces(&self) -> FaceConnectivity<<Self::C as Simplex>::FACE> {
         let approx_n_faces = self.n_elems() + self.n_verts();
-        let mut res: FaceConnectivity<<Self::C as Simplex>::FACE> =
-            FxHashMap::with_capacity_and_hasher(approx_n_faces, FxBuildHasher);
+        let mut res = FaceConnectivity::with_capacity_and_hasher(approx_n_faces, FxBuildHasher);
 
         for (i_elem, elem) in self.elems().enumerate() {
             for f in elem.faces() {
@@ -439,10 +561,11 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     /// [`Mesh::all_faces`]. Face indices are contiguous but their order is not
     /// guaranteed to match the sequential implementation.
     #[must_use]
+    #[allow(clippy::type_complexity)]
     fn all_faces_par(&self) -> FaceConnectivity<<Self::C as Simplex>::FACE> {
         let n_elems = self.n_elems();
         if n_elems == 0 {
-            return FxHashMap::with_capacity_and_hasher(0, FxBuildHasher);
+            return FaceConnectivity::default();
         }
 
         let n_threads = rayon::current_num_threads().max(1);
@@ -459,15 +582,16 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             })
             .collect::<Vec<_>>();
 
-        // Partition by face hash so each bucket owns a disjoint key set. Merging
-        // a bucket across chunks is independent from other buckets and can run in
-        // parallel. Chunks are processed in element order so face element ids stay
-        // sorted.
-        let n_buckets = n_threads.clamp(1, 64);
+        // Partition by face hash into disjoint buckets. Buckets are independent,
+        // so merge and global index assignment can run in parallel with no serial
+        // all-faces pass. n_buckets must be a power of two to match FaceConnectivity.
+        let n_buckets = n_threads.clamp(1, 64).next_power_of_two();
         let splits = maps
             .into_par_iter()
             .map(|map| {
-                let mut parts: Vec<FaceConnectivity<<Self::C as Simplex>::FACE>> = (0..n_buckets)
+                let mut parts: Vec<
+                    FxHashMap<<Self::C as Simplex>::FACE, (usize, twovec::Vec<usize>)>,
+                > = (0..n_buckets)
                     .map(|_| {
                         FxHashMap::with_capacity_and_hasher(
                             map.len() / n_buckets + 1,
@@ -478,19 +602,23 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                 for (face, val) in map {
                     let mut h = FxHasher::default();
                     face.hash(&mut h);
-                    let b = (h.finish() as usize) % n_buckets;
+                    let b = (h.finish() as usize) & (n_buckets - 1);
                     parts[b].insert(face, val);
                 }
                 parts
             })
             .collect::<Vec<_>>();
 
-        let mut per_bucket: Vec<Vec<FaceConnectivity<<Self::C as Simplex>::FACE>>> = (0..n_buckets)
+        let mut per_bucket: Vec<
+            Vec<FxHashMap<<Self::C as Simplex>::FACE, (usize, twovec::Vec<usize>)>>,
+        > = (0..n_buckets)
             .map(|_| Vec::with_capacity(n_chunks))
             .collect();
         for parts in splits {
             for (b, part) in parts.into_iter().enumerate() {
-                per_bucket[b].push(part);
+                if !part.is_empty() {
+                    per_bucket[b].push(part);
+                }
             }
         }
 
@@ -502,24 +630,44 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                     return FxHashMap::with_capacity_and_hasher(0, FxBuildHasher);
                 };
                 for part in it {
-                    if !part.is_empty() {
-                        merged.reserve(part.len());
-                        merge_faces_into(&mut merged, part);
+                    merged.reserve(part.len());
+                    for (face, (_, ids)) in part {
+                        let i_face = merged.len();
+                        match merged.entry(face) {
+                            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                let (_, merged_ids) = entry.get_mut();
+                                for id in ids {
+                                    merged_ids.push(id);
+                                }
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert((i_face, ids));
+                            }
+                        }
                     }
                 }
                 merged
             })
             .collect::<Vec<_>>();
 
-        let total_faces: usize = buckets.iter().map(FxHashMap::len).sum();
-        let mut res = FxHashMap::with_capacity_and_hasher(total_faces, FxBuildHasher);
-        for bucket in &mut buckets {
-            for (face, (_, ids)) in std::mem::take(bucket) {
-                let i_face = res.len();
-                res.insert(face, (i_face, ids));
-            }
+        // Reindex face ids in parallel. Each bucket owns disjoint keys, so
+        // assigning a contiguous id range per bucket yields globally contiguous ids.
+        let mut offsets = Vec::with_capacity(n_buckets + 1);
+        let mut total = 0usize;
+        for b in &buckets {
+            offsets.push(total);
+            total += b.len();
         }
-        res
+        offsets.push(total);
+
+        buckets.par_iter_mut().enumerate().for_each(|(i, bucket)| {
+            let offset = offsets[i];
+            for (j, (_, (i_face, _))) in bucket.iter_mut().enumerate() {
+                *i_face = offset + j;
+            }
+        });
+
+        FaceConnectivity::with_buckets(buckets)
     }
 
     /// Compute element pairs corresponding to all the internal faces (for partitioning)
