@@ -194,15 +194,17 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
             return TrySwapResult::QualitySufficient;
         }
 
-        let l_min = params.min_l_abs.min(params.min_l_rel * cavity.l_min);
-        let l_max = params.max_l_abs.max(params.max_l_rel * cavity.l_max);
+        let (l_min, l_max) = if params.min_l_rel < f64::INFINITY || params.max_l_rel > 0. {
+            let (mn, mx) = cavity.min_max_edge_len();
+            trace_if!(dbg, "min. / max. cavity edge length = {mn:.2}, {mx:.2}");
+            (
+                params.min_l_abs.min(params.min_l_rel * mn),
+                params.max_l_abs.max(params.max_l_rel * mx),
+            )
+        } else {
+            (params.min_l_abs, params.max_l_abs)
+        };
 
-        trace_if!(
-            dbg,
-            "min. / max. cavity edge length = {:.2}, {:.2}",
-            cavity.l_min,
-            cavity.l_max
-        );
         trace_if!(
             dbg,
             "min. / max. allowed edge length = {l_min:.2}, {l_max:.2}"
