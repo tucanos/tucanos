@@ -193,7 +193,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     fn verts(&self) -> impl ExactSizeIterator<Item = Vertex<D>> + Clone + '_;
 
     /// Add vertices to the mesh.
-    fn add_verts<V: Into<Vertex<D>>>(&mut self, v: impl ExactSizeIterator<Item = V>);
+    fn add_verts<V: Into<Vertex<D>>>(&mut self, v: impl IntoIterator<Item = V>);
 
     /// Number of elements
     fn n_elems(&self) -> usize;
@@ -220,8 +220,8 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     /// Remove all the elements
     fn clear_elems(&mut self);
 
-    /// Add elements to the mesh
-    fn add_elems_and_tags(&mut self, elems_and_tags: impl ExactSizeIterator<Item = (Self::C, Tag)>);
+    /// Add elements and their associated tags to the mesh.
+    fn add_elems_and_tags(&mut self, elems_and_tags: impl IntoIterator<Item = (Self::C, Tag)>);
 
     /// Get the tag of the `i`th element
     fn etag(&self, i: usize) -> Tag;
@@ -1043,17 +1043,17 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                 match <Self::C as Simplex>::N_VERTS {
                     4 => {
                         if let Ok(iter) = reader.read_tetrahedra() {
-                            res.add_elems_and_tags(meshb_elems(iter)?.into_iter());
+                            res.add_elems_and_tags(meshb_elems(iter)?);
                         }
                     }
                     3 => {
                         if let Ok(iter) = reader.read_triangles() {
-                            res.add_elems_and_tags(meshb_elems(iter)?.into_iter());
+                            res.add_elems_and_tags(meshb_elems(iter)?);
                         }
                     }
                     2 => {
                         if let Ok(iter) = reader.read_edges() {
-                            res.add_elems_and_tags(meshb_elems(iter)?.into_iter());
+                            res.add_elems_and_tags(meshb_elems(iter)?);
                         }
                     }
                     _ => unimplemented!(),
@@ -1078,17 +1078,17 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                 match <Self::C as Simplex>::N_VERTS {
                     10 => {
                         if let Ok(iter) = reader.read_quadratic_tetrahedra() {
-                            res.add_elems_and_tags(meshb_elems(iter)?.into_iter());
+                            res.add_elems_and_tags(meshb_elems(iter)?);
                         }
                     }
                     6 => {
                         if let Ok(iter) = reader.read_quadratic_triangles() {
-                            res.add_elems_and_tags(meshb_elems(iter)?.into_iter());
+                            res.add_elems_and_tags(meshb_elems(iter)?);
                         }
                     }
                     3 => {
                         if let Ok(iter) = reader.read_quadratic_edges() {
-                            res.add_elems_and_tags(meshb_elems(iter)?.into_iter());
+                            res.add_elems_and_tags(meshb_elems(iter)?);
                         }
                     }
                     _ => unimplemented!(),
@@ -1407,7 +1407,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             });
 
         let mut res = M::empty();
-        res.add_verts(verts.into_iter());
+        res.add_verts(verts);
         res.add_elems(faces.into_iter(), ftags.iter().copied());
 
         (res, vert_ids)
@@ -2027,8 +2027,8 @@ impl<const D: usize, C: Simplex> Mesh<D> for GenericMesh<D, C> {
         self.verts.par_iter()
     }
 
-    fn add_verts<V: Into<Vertex<D>>>(&mut self, v: impl ExactSizeIterator<Item = V>) {
-        self.verts.extend(v.map(Into::into));
+    fn add_verts<V: Into<Vertex<D>>>(&mut self, v: impl IntoIterator<Item = V>) {
+        self.verts.extend(v.into_iter().map(Into::into));
     }
 
     fn n_elems(&self) -> usize {
@@ -2077,10 +2077,12 @@ impl<const D: usize, C: Simplex> Mesh<D> for GenericMesh<D, C> {
         self.etags.clear();
     }
 
-    fn add_elems_and_tags(&mut self, elems_and_tags: impl ExactSizeIterator<Item = (C, Tag)>) {
-        self.elems.reserve(elems_and_tags.len());
-        self.etags.reserve(elems_and_tags.len());
-        for (e, t) in elems_and_tags {
+    fn add_elems_and_tags(&mut self, elems_and_tags: impl IntoIterator<Item = (C, Tag)>) {
+        let iter = elems_and_tags.into_iter();
+        let (lower, _) = iter.size_hint();
+        self.elems.reserve(lower);
+        self.etags.reserve(lower);
+        for (e, t) in iter {
             self.elems.push(e);
             self.etags.push(t);
         }

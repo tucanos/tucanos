@@ -188,7 +188,7 @@ where
         }
     }
 
-    pub fn extend(&mut self, data: impl ExactSizeIterator<Item = T>) {
+    pub fn extend(&mut self, data: impl IntoIterator<Item = T>) {
         match &mut self.data {
             VectorImpl::Std(x) => x.extend(data),
             VectorImpl::Native(_) => panic!("Cannot use extend native vectors"),

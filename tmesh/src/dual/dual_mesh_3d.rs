@@ -701,7 +701,7 @@ mod tests {
             [0.0, 4.0, 1.0],
             [1.0, 4.0, 1.0],
         ];
-        msh.add_verts(verts.into_iter());
+        msh.add_verts(verts);
 
         let hexas = [
             // lower-left block: x in [0,1], y in [0,1]
