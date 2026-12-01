@@ -239,7 +239,11 @@ where
     M: Mesh<D>,
 {
     let n_elems = mesh.n_elems();
-    let n_builders = n_threads - 1;
+    let n_builders = std::env::var("AF_BUILDERS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(n_threads - 1);
     // Six chunks per builder balances the load while keeping the number of maps,
     // and hence the merge work, small.
     let chunk_len = n_elems.div_ceil(6 * n_builders).max(1);
