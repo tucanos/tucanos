@@ -21,16 +21,19 @@ pub mod to_quadratic;
 
 mod vector;
 
-use std::path::Path;
+use std::{
+    hash::{Hash, Hasher},
+    path::Path,
+};
 
 use log::{debug, warn};
 use minimeshb::{reader::MeshbReader, writer::MeshbWriter};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rayon::{
-    prelude::{IndexedParallelIterator, ParallelIterator},
+    prelude::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator},
     slice::ParallelSliceMut,
 };
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 
 use crate::{
     Error, Result, Tag, Vertex,
@@ -158,13 +161,6 @@ fn meshb_elems<E: Simplex, const N: usize>(
 pub type FixedTags = (FxHashMap<Tag, Tag>, FxHashMap<Tag, twovec::Vec<Tag>>);
 pub type FaceConnectivity<S> = FxHashMap<S, (usize, twovec::Vec<usize>)>;
 
-/// Minimum number of Rayon threads needed for the pipelined [`Mesh::all_faces_par`]
-/// (one thread is dedicated to the merge, so at least two must remain for the build).
-const ALL_FACES_PAR_PIPELINE_MIN_THREADS: usize = 3;
-/// Below this number of elements the cost of spawning a pool and a merger thread
-/// is not worth hiding the merge, so the in-place parallel algorithm is used.
-const ALL_FACES_PAR_PIPELINE_MIN_ELEMS: usize = 50_000;
-
 /// Build the face connectivity of the elements `start..end` of `mesh` into a local
 /// map whose face indices are local to that range.
 fn faces_in_range<const D: usize, M>(
@@ -194,111 +190,24 @@ where
     faces
 }
 
-/// Merge `map` into `res`, keeping the element ids of every face sorted.
-fn merge_faces<F: Simplex>(
-    res: &mut Option<FaceConnectivity<F>>,
-    approx_n_faces: usize,
-    map: FaceConnectivity<F>,
-) {
-    match res {
-        None => {
-            // Reuse the first map as the result instead of re-inserting its
-            // entries into a fresh map. `reserve` only rehashes it, without
-            // hashing any key.
-            let mut map = map;
-            map.reserve(approx_n_faces.saturating_sub(map.len()));
-            *res = Some(map);
-        }
-        Some(res) => {
-            for (face, (_, ids)) in map {
-                let i_face = res.len();
-                match res.entry(face) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        let (_, res_ids) = entry.get_mut();
-                        for id in ids {
-                            res_ids.push(id);
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert((i_face, ids));
-                    }
+/// Merge `src` into `dst`, keeping the element ids of every face sorted.
+/// Both maps come from contiguous, ordered element ranges and `src` contains
+/// elements after `dst`.
+fn merge_faces_into<F: Simplex>(dst: &mut FaceConnectivity<F>, src: FaceConnectivity<F>) {
+    for (face, (_, ids)) in src {
+        let i_face = dst.len();
+        match dst.entry(face) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (_, dst_ids) = entry.get_mut();
+                for id in ids {
+                    dst_ids.push(id);
                 }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert((i_face, ids));
             }
         }
     }
-}
-
-/// Parallel [`Mesh::all_faces`] that overlaps the (inherently serial) merge with
-/// the parallel build: `n_threads - 1` worker threads build contiguous chunk maps
-/// and a dedicated merger thread folds them into the result in element order.
-fn all_faces_par_pipelined<const D: usize, M>(
-    mesh: &M,
-    n_threads: usize,
-) -> FaceConnectivity<<M::C as Simplex>::FACE>
-where
-    M: Mesh<D>,
-{
-    let n_elems = mesh.n_elems();
-    // Leave one thread for the merger: oversubscribing the CPU makes the merge
-    // starve and is slower than building on one fewer thread.
-    let n_builders = n_threads - 1;
-    // Six chunks per builder balances the load while keeping the number of maps,
-    // and hence the merge work, small.
-    let chunk_len = n_elems.div_ceil(6 * n_builders).max(1);
-    let n_chunks = n_elems.div_ceil(chunk_len);
-    let capacity = (chunk_len * <M::C as Simplex>::N_FACES / 2).max(16);
-    let approx_n_faces = 2 * n_elems + mesh.n_verts();
-
-    let (tx, rx) =
-        std::sync::mpsc::channel::<(usize, usize, FaceConnectivity<<M::C as Simplex>::FACE>)>();
-    let tx = std::sync::Mutex::new(tx);
-
-    // The merger buffers out-of-order chunks and merges them as soon as every
-    // preceding chunk has arrived, so that element ids stay sorted.
-    let merger = std::thread::spawn(move || {
-        let mut pending = std::collections::BTreeMap::<
-            usize,
-            (usize, FaceConnectivity<<M::C as Simplex>::FACE>),
-        >::new();
-        let mut res = None;
-        let mut next = 0;
-        while let Ok((start, end, map)) = rx.recv() {
-            pending.insert(start, (end, map));
-            loop {
-                let ready = match pending.first_entry() {
-                    Some(entry) if *entry.key() == next => entry.remove(),
-                    _ => break,
-                };
-                let (end, map) = ready;
-                next = end;
-                merge_faces(&mut res, approx_n_faces, map);
-            }
-        }
-        // The channel is closed: everything has arrived, drain what is left.
-        for (_, (_, map)) in std::mem::take(&mut pending) {
-            merge_faces(&mut res, approx_n_faces, map);
-        }
-        res.unwrap_or_else(|| FxHashMap::with_capacity_and_hasher(0, FxBuildHasher))
-    });
-
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_builders)
-        .build()
-        .expect("failed to build the Rayon thread pool for all_faces_par");
-    pool.install(|| {
-        use rayon::iter::IntoParallelIterator;
-        (0..n_chunks).into_par_iter().for_each(|c| {
-            let start = c * chunk_len;
-            let end = ((c + 1) * chunk_len).min(n_elems);
-            let map = faces_in_range(mesh, start, end, capacity);
-            tx.lock().unwrap().send((start, end, map)).unwrap();
-        });
-    });
-    // Close the channel so the merger can finish.
-    drop(tx);
-    merger
-        .join()
-        .expect("the all_faces_par merger thread panicked")
 }
 
 /// D-dimensional simplex mesh
@@ -531,83 +440,83 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     /// guaranteed to match the sequential implementation.
     #[must_use]
     fn all_faces_par(&self) -> FaceConnectivity<<Self::C as Simplex>::FACE> {
-        let n_threads = rayon::current_num_threads();
-        if n_threads >= ALL_FACES_PAR_PIPELINE_MIN_THREADS
-            && self.n_elems() >= ALL_FACES_PAR_PIPELINE_MIN_ELEMS
-        {
-            return all_faces_par_pipelined(self, n_threads);
+        let n_elems = self.n_elems();
+        if n_elems == 0 {
+            return FxHashMap::with_capacity_and_hasher(0, FxBuildHasher);
         }
 
-        // More chunks than threads improves load balancing; six per thread is the
-        // sweet spot on a 4-core machine. The per-chunk maps are then merged in
-        // element order, which keeps the element ids of each face sorted.
-        let min_len = self
-            .n_elems()
-            .div_ceil(6 * rayon::current_num_threads())
-            .max(1);
-        // A face is shared by ~2 elements, so a chunk holds about
-        // `min_len * N_FACES / 2` distinct faces. Sizing the local maps for that
-        // (instead of `min_len * N_FACES`) halves their memory footprint.
-        let local_capacity = (min_len * <Self::C as Simplex>::N_FACES / 2).max(16);
+        let n_threads = rayon::current_num_threads().max(1);
+        let n_chunks = n_threads.min(n_elems);
+        let chunk_len = n_elems.div_ceil(n_chunks);
+        let capacity = (chunk_len * <Self::C as Simplex>::N_FACES / 2).max(16);
 
-        let mut locals = self
-            .par_elems()
-            .enumerate()
-            .with_min_len(min_len)
-            .fold(
-                || {
-                    (
-                        usize::MAX,
-                        FaceConnectivity::with_capacity_and_hasher(local_capacity, FxBuildHasher),
-                    )
-                },
-                |(mut min_elem, mut faces), (i_elem, elem)| {
-                    min_elem = min_elem.min(i_elem);
-                    for f in elem.faces() {
-                        let key = f.sorted();
-                        let i_face = faces.len();
-                        match faces.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                                entry.get_mut().1.push(i_elem);
-                            }
-                            std::collections::hash_map::Entry::Vacant(entry) => {
-                                entry.insert((i_face, twovec::Vec::with_single(i_elem)));
-                            }
-                        }
-                    }
-                    (min_elem, faces)
-                },
-            )
+        let maps = (0..n_chunks)
+            .into_par_iter()
+            .map(|c| {
+                let start = c * chunk_len;
+                let end = ((c + 1) * chunk_len).min(n_elems);
+                faces_in_range(self, start, end, capacity)
+            })
             .collect::<Vec<_>>();
 
-        locals.sort_unstable_by_key(|(min_elem, _)| *min_elem);
-        let approx_n_faces = 2 * self.n_elems() + self.n_verts();
-        let mut locals = locals.into_iter().map(|(_, faces)| faces);
-        // Start from the first local map instead of re-inserting its entries into
-        // a fresh map. `reserve` only rehashes it (no hashing) before merging.
-        let mut res = match locals.next() {
-            Some(mut first) => {
-                first.reserve(approx_n_faces.saturating_sub(first.len()));
-                first
+        // Partition by face hash so each bucket owns a disjoint key set. Merging
+        // a bucket across chunks is independent from other buckets and can run in
+        // parallel. Chunks are processed in element order so face element ids stay
+        // sorted.
+        let n_buckets = n_threads.clamp(1, 64);
+        let splits = maps
+            .into_par_iter()
+            .map(|map| {
+                let mut parts: Vec<FaceConnectivity<<Self::C as Simplex>::FACE>> = (0..n_buckets)
+                    .map(|_| {
+                        FxHashMap::with_capacity_and_hasher(
+                            map.len() / n_buckets + 1,
+                            FxBuildHasher,
+                        )
+                    })
+                    .collect();
+                for (face, val) in map {
+                    let mut h = FxHasher::default();
+                    face.hash(&mut h);
+                    let b = (h.finish() as usize) % n_buckets;
+                    parts[b].insert(face, val);
+                }
+                parts
+            })
+            .collect::<Vec<_>>();
+
+        let mut per_bucket: Vec<Vec<FaceConnectivity<<Self::C as Simplex>::FACE>>> = (0..n_buckets)
+            .map(|_| Vec::with_capacity(n_chunks))
+            .collect();
+        for parts in splits {
+            for (b, part) in parts.into_iter().enumerate() {
+                per_bucket[b].push(part);
             }
-            None => {
-                return FxHashMap::with_capacity_and_hasher(0, FxBuildHasher);
-            }
-        };
-        for faces in locals {
-            for (face, (_, ids)) in faces {
-                let i_face = res.len();
-                match res.entry(face) {
-                    std::collections::hash_map::Entry::Occupied(mut entry) => {
-                        let (_, res_ids) = entry.get_mut();
-                        for id in ids {
-                            res_ids.push(id);
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert((i_face, ids));
+        }
+
+        let mut buckets = per_bucket
+            .into_par_iter()
+            .map(|parts| {
+                let mut it = parts.into_iter();
+                let Some(mut merged) = it.next() else {
+                    return FxHashMap::with_capacity_and_hasher(0, FxBuildHasher);
+                };
+                for part in it {
+                    if !part.is_empty() {
+                        merged.reserve(part.len());
+                        merge_faces_into(&mut merged, part);
                     }
                 }
+                merged
+            })
+            .collect::<Vec<_>>();
+
+        let total_faces: usize = buckets.iter().map(FxHashMap::len).sum();
+        let mut res = FxHashMap::with_capacity_and_hasher(total_faces, FxBuildHasher);
+        for bucket in &mut buckets {
+            for (face, (_, ids)) in std::mem::take(bucket) {
+                let i_face = res.len();
+                res.insert(face, (i_face, ids));
             }
         }
         res

@@ -283,29 +283,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_all_faces_par_pipelined_matches_serial() {
-        let mesh = box_mesh::<Mesh3d>(1.0, 24, 1.0, 24, 1.0, 24);
-
-        let serial = mesh.all_faces();
-        // Exercise the pipelined implementation explicitly, regardless of the
-        // number of threads on the test machine.
-        let parallel = crate::mesh::all_faces_par_pipelined(&mesh, 4);
-
-        assert_eq!(serial.len(), parallel.len());
-        let mut indices = parallel
-            .values()
-            .map(|(i_face, _)| *i_face)
-            .collect::<Vec<_>>();
-        indices.sort_unstable();
-        assert_eq!(indices, (0..parallel.len()).collect::<Vec<_>>());
-        for (face, (_, ids)) in &serial {
-            let (_, par_ids) = parallel.get(face).unwrap();
-            assert_eq!(ids.len(), par_ids.len());
-            assert!(ids.iter().zip(par_ids.iter()).all(|(a, b)| a == b));
-        }
-    }
-
     fn best_time(mut f: impl FnMut() -> usize) -> Duration {
         let mut best = Duration::MAX;
         for _ in 0..3 {
