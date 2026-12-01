@@ -387,14 +387,17 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     /// guaranteed to match the sequential implementation.
     #[must_use]
     fn all_faces_par(&self) -> FaceConnectivity<<Self::C as Simplex>::FACE> {
-        // Avoid creating many small local maps: merging them dominates the
-        // computation. Two tasks per thread leaves the scheduler some slack while
-        // keeping the number of maps small.
+        // More chunks than threads improves load balancing; six per thread is the
+        // sweet spot on a 4-core machine. The per-chunk maps are then merged in
+        // element order, which keeps the element ids of each face sorted.
         let min_len = self
             .n_elems()
-            .div_ceil(2 * rayon::current_num_threads())
+            .div_ceil(6 * rayon::current_num_threads())
             .max(1);
-        let local_capacity = min_len * <Self::C as Simplex>::N_FACES;
+        // A face is shared by ~2 elements, so a chunk holds about
+        // `min_len * N_FACES / 2` distinct faces. Sizing the local maps for that
+        // (instead of `min_len * N_FACES`) halves their memory footprint.
+        let local_capacity = (min_len * <Self::C as Simplex>::N_FACES / 2).max(16);
 
         let mut locals = self
             .par_elems()
@@ -407,19 +410,18 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                         FaceConnectivity::with_capacity_and_hasher(local_capacity, FxBuildHasher),
                     )
                 },
-                |(mut min_elem, mut faces): (
-                    usize,
-                    FaceConnectivity<<Self::C as Simplex>::FACE>,
-                ),
-                 (i_elem, elem)| {
+                |(mut min_elem, mut faces), (i_elem, elem)| {
                     min_elem = min_elem.min(i_elem);
                     for f in elem.faces() {
                         let key = f.sorted();
-                        if let Some((_, ids)) = faces.get_mut(&key) {
-                            ids.push(i_elem);
-                        } else {
-                            let i_face = faces.len();
-                            faces.insert(key, (i_face, twovec::Vec::with_single(i_elem)));
+                        let i_face = faces.len();
+                        match faces.entry(key) {
+                            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                entry.get_mut().1.push(i_elem);
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                entry.insert((i_face, twovec::Vec::with_single(i_elem)));
+                            }
                         }
                     }
                     (min_elem, faces)
@@ -427,13 +429,21 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             )
             .collect::<Vec<_>>();
 
-        // Merging the local maps in element order keeps the element ids of each
-        // face sorted.
         locals.sort_unstable_by_key(|(min_elem, _)| *min_elem);
         let approx_n_faces = 2 * self.n_elems() + self.n_verts();
-        let mut res: FaceConnectivity<<Self::C as Simplex>::FACE> =
-            FxHashMap::with_capacity_and_hasher(approx_n_faces, FxBuildHasher);
-        for (_, faces) in locals {
+        let mut locals = locals.into_iter().map(|(_, faces)| faces);
+        // Start from the first local map instead of re-inserting its entries into
+        // a fresh map. `reserve` only rehashes it (no hashing) before merging.
+        let mut res = match locals.next() {
+            Some(mut first) => {
+                first.reserve(approx_n_faces.saturating_sub(first.len()));
+                first
+            }
+            None => {
+                return FxHashMap::with_capacity_and_hasher(0, FxBuildHasher);
+            }
+        };
+        for faces in locals {
             for (face, (_, ids)) in faces {
                 let i_face = res.len();
                 match res.entry(face) {
