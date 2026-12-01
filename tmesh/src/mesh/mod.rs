@@ -247,11 +247,8 @@ where
     let capacity = (chunk_len * <M::C as Simplex>::N_FACES / 2).max(16);
     let approx_n_faces = 2 * n_elems + mesh.n_verts();
 
-    let (tx, rx) = std::sync::mpsc::channel::<(
-        usize,
-        usize,
-        FaceConnectivity<<M::C as Simplex>::FACE>,
-    )>();
+    let (tx, rx) =
+        std::sync::mpsc::channel::<(usize, usize, FaceConnectivity<<M::C as Simplex>::FACE>)>();
     let tx = std::sync::Mutex::new(tx);
 
     // The merger buffers out-of-order chunks and merges them as soon as every
@@ -297,7 +294,9 @@ where
     });
     // Close the channel so the merger can finish.
     drop(tx);
-    merger.join().expect("the all_faces_par merger thread panicked")
+    merger
+        .join()
+        .expect("the all_faces_par merger thread panicked")
 }
 
 /// D-dimensional simplex mesh
