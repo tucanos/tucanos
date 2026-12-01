@@ -78,38 +78,39 @@ pub struct RemesherParams {
 impl RemesherParams {
     #[must_use]
     pub fn new(max_angle: f64, n_steps: usize) -> Self {
+        let max_angle_cos = libm::cos(max_angle.to_radians());
         let mut steps = Vec::new();
         for _ in 0..n_steps {
             steps.push(RemeshingStep::Collapse(CollapseParams {
-                max_angle,
+                max_angle_cos,
                 ..CollapseParams::default()
             }));
             steps.push(RemeshingStep::Split(SplitParams {
-                max_angle,
+                max_angle_cos,
                 ..SplitParams::default()
             }));
             steps.push(RemeshingStep::Swap(SwapParams {
-                max_angle,
+                max_angle_cos,
                 q: 0.4,
                 ..SwapParams::default()
             }));
             steps.push(RemeshingStep::Swap(SwapParams {
-                max_angle,
+                max_angle_cos,
                 q: 0.8,
                 ..SwapParams::default()
             }));
             steps.push(RemeshingStep::Smooth(SmoothParams {
-                max_angle,
+                max_angle_cos,
                 ..SmoothParams::default()
             }));
         }
         steps.push(RemeshingStep::Swap(SwapParams {
-            max_angle,
+            max_angle_cos,
             q: 0.4,
             ..SwapParams::default()
         }));
         steps.push(RemeshingStep::Swap(SwapParams {
-            max_angle,
+            max_angle_cos,
             q: 0.8,
             ..SwapParams::default()
         }));
@@ -121,19 +122,20 @@ impl RemesherParams {
 
     #[must_use]
     pub fn new_ordered(max_angle: f64, n_steps: usize) -> Self {
+        let max_angle_cos = libm::cos(max_angle.to_radians());
         let pattern = [
             RemeshingStep::Collapse(CollapseParams {
-                max_angle,
+                max_angle_cos,
                 ..CollapseParams::default()
             }),
             RemeshingStep::Split(SplitParams::default()),
             RemeshingStep::Swap(SwapParams {
-                max_angle,
+                max_angle_cos,
                 ordered: true,
                 ..SwapParams::default()
             }),
             RemeshingStep::Smooth(SmoothParams {
-                max_angle,
+                max_angle_cos,
                 ..SmoothParams::default()
             }),
         ];
@@ -153,12 +155,13 @@ impl Default for RemesherParams {
 
 impl RemesherParams {
     pub fn set_max_angle(&mut self, angle: f64) {
+        let max_angle_cos = libm::cos(angle.to_radians());
         for step in &mut self.steps {
             match step {
                 RemeshingStep::Split(_) => {}
-                RemeshingStep::Collapse(p) => p.max_angle = angle,
-                RemeshingStep::Swap(p) => p.max_angle = angle,
-                RemeshingStep::Smooth(p) => p.max_angle = angle,
+                RemeshingStep::Collapse(p) => p.max_angle_cos = max_angle_cos,
+                RemeshingStep::Swap(p) => p.max_angle_cos = max_angle_cos,
+                RemeshingStep::Smooth(p) => p.max_angle_cos = max_angle_cos,
             }
         }
     }

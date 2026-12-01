@@ -39,7 +39,7 @@ pub struct PyCollapseParams {
 }
 
 impl PyCollapseParams {
-    const fn from(other: &CollapseParams) -> Self {
+    fn from(other: &CollapseParams) -> Self {
         Self {
             l: other.l,
             max_iter: other.max_iter,
@@ -47,10 +47,10 @@ impl PyCollapseParams {
             max_l_abs: other.max_l_abs,
             min_q_rel: other.min_q_rel,
             min_q_abs: other.min_q_abs,
-            max_angle: other.max_angle,
+            max_angle: libm::acos(other.max_angle_cos).to_degrees(),
         }
     }
-    const fn to(&self) -> CollapseParams {
+    fn to(&self) -> CollapseParams {
         CollapseParams {
             l: self.l,
             max_iter: self.max_iter,
@@ -58,7 +58,7 @@ impl PyCollapseParams {
             max_l_abs: self.max_l_abs,
             min_q_rel: self.min_q_rel,
             min_q_abs: self.min_q_abs,
-            max_angle: self.max_angle,
+            max_angle_cos: libm::cos(self.max_angle.to_radians()),
         }
     }
 }
@@ -107,7 +107,7 @@ pub struct PySplitParams {
 }
 
 impl PySplitParams {
-    const fn from(other: &SplitParams) -> Self {
+    fn from(other: &SplitParams) -> Self {
         Self {
             l: other.l,
             max_iter: other.max_iter,
@@ -117,10 +117,10 @@ impl PySplitParams {
             min_q_rel_bdy: other.min_q_rel_bdy,
             min_q_abs: other.min_q_abs,
             max_extensions: other.max_extensions,
-            max_angle: other.max_angle,
+            max_angle: libm::acos(other.max_angle_cos).to_degrees(),
         }
     }
-    const fn to(&self) -> SplitParams {
+    fn to(&self) -> SplitParams {
         SplitParams {
             l: self.l,
             max_iter: self.max_iter,
@@ -130,7 +130,7 @@ impl PySplitParams {
             min_q_rel_bdy: self.min_q_rel_bdy,
             min_q_abs: self.min_q_abs,
             max_extensions: self.max_extensions,
-            max_angle: self.max_angle,
+            max_angle_cos: libm::cos(self.max_angle.to_radians()),
         }
     }
 }
@@ -184,7 +184,7 @@ pub struct PySwapParams {
 }
 
 impl PySwapParams {
-    const fn from(other: &SwapParams) -> Self {
+    fn from(other: &SwapParams) -> Self {
         Self {
             q: other.q,
             max_iter: other.max_iter,
@@ -192,7 +192,7 @@ impl PySwapParams {
             max_l_abs: other.max_l_abs,
             min_l_rel: other.min_l_rel,
             min_l_abs: other.min_l_abs,
-            max_angle: other.max_angle,
+            max_angle: libm::acos(other.max_angle_cos).to_degrees(),
             ordered: other.ordered,
             min_improvement_factor: other.min_improvement_factor,
         }
@@ -205,7 +205,7 @@ impl PySwapParams {
             max_l_abs: self.max_l_abs,
             min_l_rel: self.min_l_rel,
             min_l_abs: self.min_l_abs,
-            max_angle: self.max_angle,
+            max_angle_cos: libm::cos(self.max_angle.to_radians()),
             ..Default::default()
         }
     }
@@ -274,7 +274,7 @@ impl PySmoothParams {
             method,
             relax: other.relax.clone(),
             keep_local_minima: other.keep_local_minima,
-            max_angle: other.max_angle,
+            max_angle: libm::acos(other.max_angle_cos).to_degrees(),
         }
     }
     fn to(&self) -> SmoothParams {
@@ -288,7 +288,7 @@ impl PySmoothParams {
             method,
             relax: self.relax.clone(),
             keep_local_minima: self.keep_local_minima,
-            max_angle: self.max_angle,
+            max_angle_cos: libm::cos(self.max_angle.to_radians()),
         }
     }
 }

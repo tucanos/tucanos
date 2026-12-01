@@ -55,8 +55,8 @@ pub struct SmoothParams {
     pub relax: Vec<f64>,
     /// Don't smooth vertices that are a local metric minimum
     pub keep_local_minima: bool,
-    /// Max angle between the normals of the new faces and the geometry (in degrees)
-    pub max_angle: f64,
+    /// Min. cosine of the angle between the normals of the new faces and the geometry
+    pub max_angle_cos: f64,
 }
 
 impl Default for SmoothParams {
@@ -66,7 +66,7 @@ impl Default for SmoothParams {
             method: SmoothingMethod::Laplacian,
             relax: vec![0.5, 0.25, 0.125],
             keep_local_minima: false,
-            max_angle: 25.0,
+            max_angle_cos: libm::cos(25.0_f64.to_radians()),
         }
     }
 }
@@ -173,7 +173,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
         cavity: &mut Cavity<D, C, M>,
         verts: &[usize],
     ) -> (usize, usize, usize) {
-        let min_cosine = libm::cos(params.max_angle.to_radians());
+        let min_cosine = params.max_angle_cos;
         let (mut n_fails, mut n_min, mut n_smooth) = (0, 0, 0);
         for i0 in verts.iter().copied() {
             trace!("Try to smooth vertex {i0}");

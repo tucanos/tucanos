@@ -92,11 +92,11 @@ where
         max_l_abs: f64::MAX,
         min_q_rel: 1e-6,
         min_q_abs: 1e-6,
-        max_angle: 25.0,
+        max_angle_cos: libm::cos(25.0_f64.to_radians()),
     });
     let smooth = RemeshingStep::Smooth(SmoothParams {
         n_iter: 3,
-        max_angle: 25.0,
+        max_angle_cos: libm::cos(25.0_f64.to_radians()),
         method: SmoothingMethod::Laplacian,
         relax: vec![1.0, 0.5, 0.25],
         keep_local_minima: false,

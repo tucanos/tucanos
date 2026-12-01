@@ -36,8 +36,8 @@ pub struct SwapParams {
     pub min_l_rel: f64,
     /// Constraint the length of the newly created edges to be > swap_min_l_abs during swap
     pub min_l_abs: f64,
-    /// Max angle between the normals of the new faces and the geometry (in degrees)
-    pub max_angle: f64,
+    /// Min. cosine of the angle between the normals of the new faces and the geometry
+    pub max_angle_cos: f64,
     /// Use an alternative algorithm where edges are ordered
     ///
     /// In this case `q` and `max_iter` are ignored
@@ -55,7 +55,7 @@ impl Default for SwapParams {
             max_l_abs: 1.5 * f64::sqrt(2.0),
             min_l_rel: 0.75,
             min_l_abs: 0.75 / f64::sqrt(2.0),
-            max_angle: 25.0,
+            max_angle_cos: libm::cos(25.0_f64.to_radians()),
             ordered: false,
             min_improvement_factor: 1.05, // Default to 5%
         }
@@ -168,7 +168,7 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
         cavity: &Cavity<D, C, M>,
         geom: &G,
     ) -> TrySwapResult {
-        let min_cosine = libm::cos(params.max_angle.to_radians());
+        let min_cosine = params.max_angle_cos;
         let dbg = self.debug_edge(edg);
 
         trace_if!(dbg, "Try to swap edge {edg:?}");
@@ -315,8 +315,8 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
     ///   min(1/sqrt(2), max(params.swap_min_l_abs, params.cswap_min_l_rel * min(l)))
     /// - no edge larger than
     ///   max(sqrt(2), min(params.swap_max_l_abs, params.swap_max_l_rel * max(l)))
-    /// - no new boundary face is created if its normal forms an angle > than
-    ///   params.max_angle with the normal of the geometry at the face center
+    /// - no new boundary face is created if the cosine between its normal and the
+    ///   geometry normal at the face center is < `params.max_angle_cos`
     /// - the edge swap increases the minimum quality of the adjacent elements
     ///
     /// where min(l) and max(l) as the min/max edge length over the entire mesh
