@@ -231,12 +231,11 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
                 let ftype = FilledCavityType::MovedVertex((i0_local, p0_new, *m0));
                 let filled_cavity = FilledCavity::new(cavity, ftype);
 
-                if !filled_cavity.check_normals(&self.topo, geom, max_angle_cos) {
-                    trace!("Cannot smooth, would create a non smooth surface");
-                    continue;
-                }
-
                 if let CavityCheckStatus::Ok(_) = filled_cavity.check(0.0, f64::MAX, cavity.q_min) {
+                    if !filled_cavity.check_normals(&self.topo, geom, max_angle_cos) {
+                        trace!("Cannot smooth, would create a non smooth surface");
+                        continue;
+                    }
                     valid = true;
                     break;
                 }
