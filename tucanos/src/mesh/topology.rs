@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize, ser::SerializeStruct};
 use std::fmt;
 use std::{collections::HashSet, fs::File, io::Write};
 use tmesh::graph::CSRGraph;
-use tmesh::mesh::{Mesh, Simplex, get_face_to_elem};
+use tmesh::mesh::{FaceConnectivity, Mesh, Simplex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TopoNode {
@@ -494,7 +494,7 @@ impl Topology {
         &mut self,
         f: C,
         f2tag: Option<&FxHashMap<C, Tag>>,
-        elems: &tmesh::mesh::twovec::Vec<usize>,
+        elems: &[usize],
         etag: impl Fn(usize) -> Tag,
         vtags: &mut [TopoTag],
     ) -> Option<Tag> {
@@ -692,13 +692,13 @@ impl Topology {
         }
 
         // Add face tags
-        let face2elems = get_face_to_elem(mesh.elems());
+        let face2elems = mesh.all_faces();
         let face2tag = mesh
             .faces()
             .zip(mesh.ftags())
             .map(|(f, t)| (f.sorted(), t))
             .collect::<FxHashMap<_, _>>();
-        for (&f, elems) in &face2elems {
+        for (&f, (_, elems)) in &face2elems {
             self.update_tags(f, Some(&face2tag), elems, |i| mesh.etag(i), &mut vtags);
         }
 
@@ -717,8 +717,8 @@ impl Topology {
                 // Add edge tags and collect the tagged edges
                 let mut edges = Vec::new();
                 let mut edgtags = Vec::new();
-                let edge2faces = get_face_to_elem(mesh.faces());
-                for (&edge, faces) in &edge2faces {
+                let edge2faces = FaceConnectivity::from_elems(mesh.faces());
+                for (&edge, (_, faces)) in &edge2faces {
                     assert!(
                         faces.len() != 1,
                         "An edge cannot belong to a single tagged face for tetrahedra meshes: edge {edge:?}, faces {faces:?}"
@@ -732,8 +732,8 @@ impl Topology {
                 }
 
                 // Add node tags and collect the tagged nodes
-                let node2edge = get_face_to_elem(edges);
-                for (&node, edges) in &node2edge {
+                let node2edge = FaceConnectivity::from_elems(edges.iter().copied());
+                for (&node, (_, edges)) in &node2edge {
                     self.update_tags(node, None, edges, |i| edgtags[i], &mut vtags);
                 }
 
@@ -741,8 +741,8 @@ impl Topology {
             }
             2 => {
                 // Add node tags and collect the tagged nodes
-                let node2edge = get_face_to_elem(mesh.faces());
-                for (&node, edges) in &node2edge {
+                let node2edge = FaceConnectivity::from_elems(mesh.faces());
+                for (&node, (_, edges)) in &node2edge {
                     self.update_tags(node, None, edges, |i| mesh.ftag(i), &mut vtags);
                 }
                 if D == 3 {
@@ -834,7 +834,7 @@ impl MeshTopology {
 
         self.topo.check()?;
 
-        let face2elems = get_face_to_elem(mesh.elems());
+        let face2elems = mesh.all_faces();
         for (f, t) in mesh.faces().zip(mesh.ftags()) {
             if t == 0 {
                 continue;
@@ -842,14 +842,15 @@ impl MeshTopology {
             let Some(node) = self.topo.get((d - 1, t)) else {
                 return Err(Error::from(&format!("Tag {:?} not present", (d - 1, t))));
             };
-            let etags = face2elems
-                .get(&f.sorted())
-                .map_or_else(FxHashSet::default, |elems| {
-                    elems
-                        .iter()
-                        .map(|&i| mesh.etag(i))
-                        .collect::<FxHashSet<_>>()
-                });
+            let etags =
+                face2elems
+                    .get(&f.sorted())
+                    .map_or_else(FxHashSet::default, |(_, elems)| {
+                        elems
+                            .iter()
+                            .map(|&i| mesh.etag(i))
+                            .collect::<FxHashSet<_>>()
+                    });
             if etags != node.parents {
                 let mut inferred = etags.into_iter().collect::<Vec<_>>();
                 inferred.sort_unstable();
