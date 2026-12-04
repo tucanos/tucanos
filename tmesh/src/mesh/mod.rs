@@ -159,6 +159,9 @@ fn meshb_elems<E: Simplex, const N: usize>(
 
 pub type FixedTags = (FxHashMap<Tag, Tag>, FxHashMap<Tag, twovec::Vec<Tag>>);
 
+/// Dense per-face tags, where `None` marks a face that is not stored in the mesh.
+type FaceTags = Vec<Option<Tag>>;
+
 /// Face connectivity: sorted face keys and the elements touching each face.
 ///
 /// The face index is the position in the sorted `keys` array. The incident
@@ -763,10 +766,11 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             debug!("{n} elements reoriented");
         }
         let all_faces = self.all_faces();
-        let btags = self.tag_boundary_faces(&all_faces);
-        let itags = self.tag_internal_faces(&all_faces);
+        let mut tagged_faces = self.tagged_face_tags(&all_faces);
+        let btags = self.tag_boundary_faces_with_tags(&all_faces, &mut tagged_faces);
+        let itags = self.tag_internal_faces_with_tags(&all_faces, &mut tagged_faces);
         self.fix_faces_orientation(&all_faces);
-        self.check(&all_faces)?;
+        self.check_with_tags(&all_faces, &tagged_faces)?;
         Ok((btags, itags))
     }
 
@@ -829,31 +833,50 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         next
     }
 
+    /// Dense tag array indexed by the face index in `all_faces`.
+    ///
+    /// Faces that are not stored in the mesh are left to `None`.
+    fn tagged_face_tags(
+        &self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+    ) -> FaceTags {
+        let mut tags = vec![None; all_faces.len()];
+        for (f, t) in self.faces().zip(self.ftags()) {
+            if let Some((i, _)) = all_faces.get(&f.sorted()) {
+                tags[i] = Some(t);
+            }
+        }
+        tags
+    }
+
     /// Compute the faces that are connected to only one element and that are not already tagged
     fn tag_boundary_faces(
         &mut self,
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
     ) -> FxHashMap<Tag, Tag> {
-        let tagged_faces = self
-            .par_faces()
-            .zip(self.par_ftags())
-            .map(|(f, t)| (f.sorted(), t))
-            .collect::<FxHashMap<_, _>>();
+        let mut tagged_faces = self.tagged_face_tags(all_faces);
+        self.tag_boundary_faces_with_tags(all_faces, &mut tagged_faces)
+    }
 
-        let mut tags = self.ftags().collect();
+    fn tag_boundary_faces_with_tags(
+        &mut self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+        tagged_faces: &mut [Option<Tag>],
+    ) -> FxHashMap<Tag, Tag> {
+        let mut used_tags = self.ftags().collect();
 
         let mut n = 0;
         let mut res = FxHashMap::with_hasher(FxBuildHasher);
         let mut parent_tag = FxHashMap::with_hasher(FxBuildHasher);
         // add untagged boundary faces
-        for (f, (_, ids)) in all_faces {
+        for (f, (i_face, ids)) in all_faces {
             let i = if ids.len() == 1 {
                 ids[0]
             } else {
                 continue;
             };
 
-            if let Some(tag) = tagged_faces.get(f) {
+            if let Some(tag) = tagged_faces[i_face] {
                 let parent = parent_tag.entry(tag).or_insert_with(|| self.etag(i));
                 assert_eq!(
                     *parent,
@@ -877,13 +900,15 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             }
             assert!(ok);
             let etag = self.etag(i);
-            if let Some(&tmp) = res.get(&etag) {
-                self.add_faces(std::iter::once(f), std::iter::once(tmp));
+            let tag = if let Some(&tmp) = res.get(&etag) {
+                tmp
             } else {
-                let tag = Self::find_tag(&mut tags);
+                let tag = Self::find_tag(&mut used_tags);
                 res.insert(etag, tag);
-                self.add_faces(std::iter::once(f), std::iter::once(tag));
-            }
+                tag
+            };
+            self.add_faces(std::iter::once(f), std::iter::once(tag));
+            tagged_faces[i_face] = Some(tag);
         }
         debug!("tagged {n} boundary faces");
         res
@@ -894,24 +919,27 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         &mut self,
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
     ) -> FxHashMap<Tag, twovec::Vec<Tag>> {
-        let mut res: FxHashMap<Tag, twovec::Vec<Tag>> = FxHashMap::with_hasher(FxBuildHasher);
+        let mut tagged_faces = self.tagged_face_tags(all_faces);
+        self.tag_internal_faces_with_tags(all_faces, &mut tagged_faces)
+    }
 
-        let tagged_faces = self
-            .par_faces()
-            .zip(self.par_ftags())
-            .map(|(f, t)| (f.sorted(), t))
-            .collect::<FxHashMap<_, _>>();
+    fn tag_internal_faces_with_tags(
+        &mut self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+        tagged_faces: &mut [Option<Tag>],
+    ) -> FxHashMap<Tag, twovec::Vec<Tag>> {
+        let mut res: FxHashMap<Tag, twovec::Vec<Tag>> = FxHashMap::with_hasher(FxBuildHasher);
 
         let mut used_tags = self.ftags().collect();
 
         // check that the tagged internal faces with the same tag separate the
         // same element tags
         let mut existing: FxHashMap<Tag, twovec::Vec<Tag>> = FxHashMap::with_hasher(FxBuildHasher);
-        for (f, (_, ids)) in all_faces {
+        for (_, (i_face, ids)) in all_faces {
             if ids.len() > 1 {
                 let tags = ids.iter().map(|&i| self.etag(i)).collect::<FxHashSet<_>>();
                 if tags.len() > 1
-                    && let Some(tag) = tagged_faces.get(f)
+                    && let Some(tag) = tagged_faces[i_face]
                 {
                     let mut tmp = tags.into_iter().collect::<Vec<_>>();
                     tmp.sort_unstable();
@@ -919,7 +947,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                     for t in tmp {
                         tags.push(t);
                     }
-                    if let Some(tmp) = existing.get(tag) {
+                    if let Some(tmp) = existing.get(&tag) {
                         if tmp.len() != tags.len()
                             || tmp.iter().zip(tags.iter()).any(|(&a, &b)| a != b)
                         {
@@ -930,7 +958,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                             );
                         }
                     } else {
-                        existing.insert(*tag, tags);
+                        existing.insert(tag, tags);
                     }
                 }
             }
@@ -938,10 +966,10 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
 
         // add untagged internal faces
         let mut n = 0;
-        for (f, (_, ids)) in all_faces {
+        for (f, (i_face, ids)) in all_faces {
             if ids.len() > 1 {
                 let tags = ids.iter().map(|&i| self.etag(i)).collect::<FxHashSet<_>>();
-                if (tags.len() > 1 || ids.len() > 2) && !tagged_faces.contains_key(f) {
+                if (tags.len() > 1 || ids.len() > 2) && tagged_faces[i_face].is_none() {
                     if ids.len() > 2 && ids.len() != tags.len() {
                         unimplemented!("ids = {ids:?}, tags = {tags:?}");
                     }
@@ -980,6 +1008,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                             && tmp.iter().zip(tags.iter()).all(|(&a, &b)| a == b)
                         {
                             self.add_faces(std::iter::once(f), std::iter::once(*t));
+                            tagged_faces[i_face] = Some(*t);
                             found = true;
                             break;
                         }
@@ -988,6 +1017,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                         let tag = Self::find_tag(&mut used_tags);
                         res.insert(tag, tags);
                         self.add_faces(std::iter::once(f), std::iter::once(tag));
+                        tagged_faces[i_face] = Some(tag);
                     }
                 }
             }
@@ -1003,15 +1033,20 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     ///   - element orientations
     ///   - boundary faces and faces connecting elements with different tags are present
     fn check(&self, all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>) -> Result<()> {
+        let tagged_faces = self.tagged_face_tags(all_faces);
+        self.check_with_tags(all_faces, &tagged_faces)
+    }
+
+    fn check_with_tags(
+        &self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+        tagged_faces: &[Option<Tag>],
+    ) -> Result<()> {
         self.check_sizes()?;
         self.check_all_vertices_used()?;
         self.check_elem_and_face_indices(all_faces)?;
         self.check_volumes()?;
-        let tagged_faces = self
-            .par_faces()
-            .map(|f| f.sorted())
-            .collect::<FxHashSet<_>>();
-        self.check_required_tagged_faces(all_faces, &tagged_faces)?;
+        self.check_required_tagged_faces(all_faces, tagged_faces)?;
         self.check_face_orientation_and_internal_tags(all_faces)?;
         self.check_volume_consistency(all_faces)?;
         Ok(())
@@ -1083,22 +1118,22 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     fn check_required_tagged_faces(
         &self,
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
-        tagged_faces: &FxHashSet<<Self::C as Simplex>::FACE>,
+        tagged_faces: &[Option<Tag>],
     ) -> Result<()> {
         // tagged faces
-        for (f, (_, ids)) in all_faces {
+        for (i_face, (f, (_, ids))) in all_faces.iter().enumerate() {
             if ids.len() > 1 {
                 let same_tags = ids
                     .iter()
                     .skip(1)
                     .all(|&i| self.etag(i) == self.etag(ids[0]));
-                if (!same_tags || ids.len() > 2) && !tagged_faces.contains(f) {
+                if (!same_tags || ids.len() > 2) && tagged_faces[i_face].is_none() {
                     let tags = ids.iter().map(|&i| self.etag(i)).collect::<Vec<_>>();
                     return Err(Error::from(&format!(
                         "Internal boundary face {f:?} not tagged (elems = {ids:?}, tags = {tags:?})"
                     )));
                 }
-            } else if !tagged_faces.contains(f) {
+            } else if tagged_faces[i_face].is_none() {
                 return Err(Error::from(&format!("Boundary face {f:?} not tagged")));
             }
         }
