@@ -236,17 +236,37 @@ mod tests {
     use crate::{
         Tag, Vert3d, assert_delta,
         mesh::{
-            AdativeBoundsQuadraticTetrahedron, BoundaryMesh3d, Edge, GSimplex, GradientMethod,
-            Mesh, Mesh3d, QuadraticBoundaryMesh3d, QuadraticMesh3d, Simplex, SubMesh, bandwidth,
-            box_mesh, get_face_to_elem,
+            AdativeBoundsQuadraticTetrahedron, BoundaryMesh3d, Edge, FaceConnectivity, GSimplex,
+            GradientMethod, Mesh, Mesh3d, QuadraticBoundaryMesh3d, QuadraticMesh3d, Simplex,
+            SubMesh, bandwidth, box_mesh,
             mesh_3d::ball_mesh,
             partition::{HilbertPartitioner, RCMPartitioner},
-            quadratic_ball_mesh,
+            quadratic_ball_mesh, twovec,
         },
     };
     use rayon::iter::ParallelIterator;
-    use rustc_hash::FxHashSet;
+    use rustc_hash::{FxHashMap, FxHashSet};
     use std::f64::consts::PI;
+
+    /// Reference implementation used to validate `FaceConnectivity`.
+    fn legacy_face_to_elems<C: Simplex>(
+        elems: impl IntoIterator<Item = C, IntoIter: ExactSizeIterator>,
+    ) -> FxHashMap<C::FACE, twovec::Vec<usize>> {
+        let mut map: FxHashMap<C::FACE, twovec::Vec<usize>> = FxHashMap::default();
+        for (i_elem, elem) in elems.into_iter().enumerate() {
+            for i_face in 0..C::N_FACES {
+                let f = elem.face(i_face).sorted();
+                let n = map.get_mut(&f);
+                if let Some(n) = n {
+                    n.push(i_elem);
+                } else {
+                    map.insert(f, twovec::Vec::with_single(i_elem));
+                }
+            }
+        }
+
+        map
+    }
 
     #[test]
     fn test_box() {
@@ -262,26 +282,27 @@ mod tests {
     #[test]
     fn test_all_faces_matches_reference() {
         let mesh = box_mesh::<Mesh3d>(1.0, 6, 1.0, 5, 1.0, 4).random_shuffle();
-        let reference = get_face_to_elem(mesh.elems());
+        let reference = legacy_face_to_elems(mesh.elems());
 
-        let faces = mesh.all_faces();
-        assert_eq!(faces.len(), reference.len());
+        for faces in [mesh.all_faces(), FaceConnectivity::from_elems(mesh.elems())] {
+            assert_eq!(faces.len(), reference.len());
 
-        // Face indices are the position in the sorted keys.
-        let mut prev = None;
-        for (face, (i_face, ids)) in &faces {
-            if let Some(prev) = prev {
-                assert!(prev < *face, "face keys are not sorted");
+            // Face indices are the position in the sorted keys.
+            let mut prev = None;
+            for (face, (i_face, ids)) in &faces {
+                if let Some(prev) = prev {
+                    assert!(prev < *face, "face keys are not sorted");
+                }
+                prev = Some(*face);
+
+                // Element ids are ascending within each face.
+                assert!(ids.windows(2).all(|w| w[0] < w[1]));
+
+                let expected = reference.get(face).unwrap();
+                assert_eq!(ids.len(), expected.len());
+                assert!(ids.iter().zip(expected.iter()).all(|(a, b)| a == b));
+                assert_eq!(i_face, faces.get(face).unwrap().0);
             }
-            prev = Some(*face);
-
-            // Element ids are ascending within each face.
-            assert!(ids.windows(2).all(|w| w[0] < w[1]));
-
-            let expected = reference.get(face).unwrap();
-            assert_eq!(ids.len(), expected.len());
-            assert!(ids.iter().zip(expected.iter()).all(|(a, b)| a == b));
-            assert_eq!(i_face, faces.get(face).unwrap().0);
         }
     }
 
