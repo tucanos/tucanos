@@ -1,9 +1,7 @@
-use rustc_hash::{FxBuildHasher, FxHashMap};
-
-use super::{Edge, Mesh, Prism, Quadrangle, Simplex, pri2tets, qua2tris};
+use super::{Edge, Mesh, Prism, Quadrangle, Simplex, SortedMap, pri2tets, qua2tris};
 use crate::{Error, Result, Tag, Vertex};
 
-pub type SplitEdgeData<T> = FxHashMap<Edge<T>, T>;
+pub type SplitEdgeData<T> = SortedMap<Edge<T>, T>;
 type SplitElemData<C> = (Vec<C>, Vec<Tag>, Vec<<C as Simplex>::FACE>, Vec<Tag>);
 
 /// Rotates a triangle so that the vertex on the single side of the isosurface comes first.
@@ -27,7 +25,7 @@ fn rotate_triangle_single_side(mut tri: [usize; 3], f: &[f64]) -> ([usize; 3], b
 fn split_triangle_data<C: Simplex>(
     tri: [usize; 3],
     f: &[f64],
-    split_edgs: &FxHashMap<Edge<C::T>, C::T>,
+    split_edgs: &SplitEdgeData<C::T>,
 ) -> ([usize; 3], usize, usize, bool) {
     let (tri, single_is_pos) = rotate_triangle_single_side(tri, f);
     let i0 = *split_edgs.get(&Edge::new(tri[0], tri[1]).sorted()).unwrap();
@@ -55,11 +53,12 @@ fn split_isosurface_edges<const D: usize, M: Mesh<D>>(
     mesh: &M,
     f: &[f64],
 ) -> (Vec<Vertex<D>>, SplitEdgeData<<M::C as Simplex>::T>) {
-    let mut split_edgs = FxHashMap::with_hasher(FxBuildHasher);
-    let mut idx = mesh.n_verts();
+    let edges = mesh.edges();
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
     let mut new_verts = mesh.verts().collect::<Vec<_>>();
 
-    for &edg in mesh.edges().keys() {
+    for &edg in edges.keys() {
         let [i0, i1] = edg.into();
         if f[i0] == 0.0 && f[i1] == 0.0 {
             todo!();
@@ -69,12 +68,12 @@ fn split_isosurface_edges<const D: usize, M: Mesh<D>>(
             assert!((0.0..=1.0).contains(&t));
             let p = (1.0 - t) * mesh.vert(i0) + t * mesh.vert(i1);
             new_verts.push(p);
-            split_edgs.insert(edg, idx.try_into().unwrap());
-            idx += 1;
+            keys.push(edg);
+            values.push((new_verts.len() - 1).try_into().unwrap());
         }
     }
 
-    (new_verts, split_edgs)
+    (new_verts, SortedMap::from_sorted(keys, values))
 }
 
 /// Splits a tetrahedron along the isosurface, adding the resulting new tetrahedra and their tags to the provided vectors.
