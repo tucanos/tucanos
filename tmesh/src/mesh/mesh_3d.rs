@@ -320,14 +320,14 @@ mod tests {
         assert_eq!(edges.len(), reference.len());
 
         let mut prev = None;
-        for (i, (edge, &value)) in edges.iter().enumerate() {
+        for (i, (edge, value)) in edges.iter().enumerate() {
             assert_eq!(i, value);
             assert!(reference.contains(edge));
             if let Some(prev) = prev {
                 assert!(prev < *edge, "edge keys are not sorted");
             }
             prev = Some(*edge);
-            assert_eq!(edges.get(edge), Some(&value));
+            assert_eq!(edges.get(edge), Some(value));
         }
     }
 
