@@ -73,7 +73,7 @@ pub use mesh_3d::{
     Mesh3d, QuadraticMesh3d, ball_mesh, box_mesh, nonuniform_box_mesh, quadratic_ball_mesh,
 };
 use partition::Partitioner;
-pub use sorted_map::SortedMap;
+pub use sorted_map::{DenseSortedMap, SortedMap};
 use split::{split_edgs, split_tets, split_tris};
 pub use vector::Vector;
 
@@ -312,12 +312,12 @@ impl<'a, S: Simplex> IntoIterator for &'a FaceConnectivity<S> {
 /// sorted keys array.
 fn edges_from_mesh<const D: usize, M: Mesh<D>>(
     mesh: &M,
-) -> SortedMap<Edge<<M::C as Simplex>::T>, usize> {
+) -> DenseSortedMap<Edge<<M::C as Simplex>::T>> {
     let n_verts = mesh.n_verts();
     let n_elems = mesh.n_elems();
     let n = n_elems * <M::C as Simplex>::N_EDGES;
     if n == 0 {
-        return SortedMap::default();
+        return DenseSortedMap::default();
     }
 
     let mut offsets = vec![0usize; n_verts + 1];
@@ -343,7 +343,6 @@ fn edges_from_mesh<const D: usize, M: Mesh<D>>(
     }
 
     let mut keys = Vec::new();
-    let mut values = Vec::new();
     for v in 0..n_verts {
         let bucket = &mut bucketed[offsets[v]..offsets[v + 1]];
         bucket.sort_unstable();
@@ -355,13 +354,10 @@ fn edges_from_mesh<const D: usize, M: Mesh<D>>(
                 n_unique += 1;
             }
         }
-        for &e in &bucket[..n_unique] {
-            keys.push(e);
-            values.push(keys.len() - 1);
-        }
+        keys.extend_from_slice(&bucket[..n_unique]);
     }
 
-    SortedMap::from_sorted(keys, values)
+    DenseSortedMap::from_sorted(keys)
 }
 
 /// Split `data` into contiguous slices ending at each value of `bounds`.
@@ -749,7 +745,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     ///
     /// The sorted edges are returned with their dense edge index, i.e. the
     /// position of the edge in the sorted keys array.
-    fn edges(&self) -> SortedMap<Edge<<Self::C as Simplex>::T>, usize> {
+    fn edges(&self) -> DenseSortedMap<Edge<<Self::C as Simplex>::T>> {
         edges_from_mesh(self)
     }
 
@@ -2085,7 +2081,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     fn split(&self) -> Self {
         let mut res = Self::empty();
 
-        let mut edges = self.edges();
+        let edges = self.edges();
 
         // Assign the new vertex ids in the order in which the edges are first
         // encountered. This keeps the numbering produced by `split` stable,
@@ -2095,7 +2091,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         for i_elem in 0..self.n_elems() {
             for e in self.elem(i_elem).edges() {
                 let e = Edge::<<Self::C as Simplex>::T>::from_iter(e.sorted());
-                let i = *edges.get(&e).unwrap();
+                let i = edges.get(&e).unwrap();
                 if edge_ids[i] == usize::MAX {
                     edge_ids[i] = n_edges;
                     n_edges += 1;
@@ -2107,7 +2103,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         // Vertices
         res.add_verts(self.verts());
         let mut verts = vec![Vertex::<D>::zeros(); edges.len()];
-        for (i, (edg, _)) in edges.iter().enumerate() {
+        for (edg, i) in edges.iter() {
             let p0 = self.vert(edg.get(0));
             let p1 = self.vert(edg.get(1));
             verts[edge_ids[i]] = 0.5 * (p0 + p1);
@@ -2115,22 +2111,26 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         res.add_verts(verts.iter().copied());
 
         // Use the stable ids and add the vertex offset
-        for (v, &id) in edges.values_mut().zip(&edge_ids) {
-            *v = id + self.n_verts();
-        }
+        let new_vert_ids = edge_ids
+            .iter()
+            .map(|&id| id + self.n_verts())
+            .collect::<Vec<_>>();
 
         // Cells
         match <Self::C as Simplex>::N_VERTS {
             4 => {
-                let (elems, etags) = split_tets(self.elems().zip(self.etags()), &edges);
+                let (elems, etags) =
+                    split_tets(self.elems().zip(self.etags()), &edges, &new_vert_ids);
                 res.add_elems(elems.iter().copied(), etags.iter().copied());
             }
             3 => {
-                let (elems, etags) = split_tris(self.elems().zip(self.etags()), &edges);
+                let (elems, etags) =
+                    split_tris(self.elems().zip(self.etags()), &edges, &new_vert_ids);
                 res.add_elems(elems.iter().copied(), etags.iter().copied());
             }
             2 => {
-                let (elems, etags) = split_edgs(self.elems().zip(self.etags()), &edges);
+                let (elems, etags) =
+                    split_edgs(self.elems().zip(self.etags()), &edges, &new_vert_ids);
                 res.add_elems(elems.iter().copied(), etags.iter().copied());
             }
             _ => unreachable!(),
@@ -2139,11 +2139,13 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         // Faces
         match <Self::C as Simplex>::FACE::N_VERTS {
             3 => {
-                let (faces, ftags) = split_tris(self.faces().zip(self.ftags()), &edges);
+                let (faces, ftags) =
+                    split_tris(self.faces().zip(self.ftags()), &edges, &new_vert_ids);
                 res.add_faces(faces.iter().copied(), ftags.iter().copied());
             }
             2 => {
-                let (faces, ftags) = split_edgs(self.faces().zip(self.ftags()), &edges);
+                let (faces, ftags) =
+                    split_edgs(self.faces().zip(self.ftags()), &edges, &new_vert_ids);
                 res.add_faces(faces.iter().copied(), ftags.iter().copied());
             }
             1 => {

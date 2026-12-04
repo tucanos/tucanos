@@ -37,7 +37,7 @@ use crate::{
     Tag, Vert2d,
     dual::poly_mesh::PolyFaceType,
     mesh::{
-        Edge, GEdge, GSimplex, GTriangle, Idx, Mesh, Simplex, SortedMap, Triangle,
+        DenseSortedMap, Edge, GEdge, GSimplex, GTriangle, Idx, Mesh, Simplex, Triangle,
         sort_elem_min_ids,
     },
 };
@@ -103,7 +103,7 @@ impl<T: Idx> DualMesh2d<T> {
 
     fn init_vertices(
         msh: &impl Mesh<2, C = Triangle<T>>,
-        all_edges: &SortedMap<Edge<T>, usize>,
+        all_edges: &DenseSortedMap<Edge<T>>,
         t: DualType,
     ) -> VertexBuild2d {
         let n_edges = all_edges.len();
@@ -119,7 +119,7 @@ impl<T: Idx> DualMesh2d<T> {
         }
 
         verts.resize(verts.len() + n_edges, Vert2d::zeros());
-        for (&edge, &i_edge) in all_edges {
+        for (edge, i_edge) in all_edges {
             let ge = GEdge::new(&msh.vert(edge.get(0)), &msh.vert(edge.get(1)));
             verts[n_bdy_verts + i_edge] = ge.center();
         }
@@ -134,7 +134,7 @@ impl<T: Idx> DualMesh2d<T> {
                 }
                 DualCellCenter::Face(f) => {
                     let edge = Edge::new(e.get(f.get(0)), e.get(f.get(1))).sorted();
-                    vert_idx_elem[i_elem] = n_bdy_verts + all_edges[&edge];
+                    vert_idx_elem[i_elem] = n_bdy_verts + all_edges.get(&edge).unwrap();
                 }
             }
         }
@@ -185,7 +185,7 @@ impl<T: Idx> DualMesh2d<T> {
 
     fn build_internal_faces(
         msh: &impl Mesh<2, C = Triangle<T>>,
-        all_edges: &SortedMap<Edge<T>, usize>,
+        all_edges: &DenseSortedMap<Edge<T>>,
         vb: &VertexBuild2d,
         poly_to_face_ptr: &[usize],
         state: &mut FaceBuildState2d<T>,
@@ -194,10 +194,10 @@ impl<T: Idx> DualMesh2d<T> {
             for edg in e.edges() {
                 let (i_edge, sgn) = if edg.get(0) < edg.get(1) {
                     let tmp = Edge::new(edg.get(0), edg.get(1));
-                    (*all_edges.get(&tmp).unwrap(), 1.0)
+                    (all_edges.get(&tmp).unwrap(), 1.0)
                 } else {
                     let tmp = Edge::new(edg.get(1), edg.get(0));
-                    (*all_edges.get(&tmp).unwrap(), -1.0)
+                    (all_edges.get(&tmp).unwrap(), -1.0)
                 };
 
                 let face = Edge::new(vb.n_bdy_verts + i_edge, vb.vert_idx_elem[i_elem]);
@@ -232,13 +232,13 @@ impl<T: Idx> DualMesh2d<T> {
 
     fn build_boundary_faces(
         msh: &impl Mesh<2, C = Triangle<T>>,
-        all_edges: &SortedMap<Edge<T>, usize>,
+        all_edges: &DenseSortedMap<Edge<T>>,
         vb: &VertexBuild2d,
         poly_to_face_ptr: &[usize],
         state: &mut FaceBuildState2d<T>,
     ) {
         for (f, tag) in msh.faces().zip(msh.ftags()) {
-            let i_edge = all_edges[&f.sorted()];
+            let i_edge = all_edges.get(&f.sorted()).unwrap();
             let v0 = vb.bdy_verts[&f.get(0)];
             let v1 = vb.bdy_verts[&f.get(1)];
             let em = vb.n_bdy_verts + i_edge;
@@ -305,12 +305,12 @@ impl<T: Idx> DualMesh2d<T> {
     }
 
     fn collect_edges_and_normals(
-        all_edges: &SortedMap<Edge<T>, usize>,
+        all_edges: &DenseSortedMap<Edge<T>>,
         edge_normals: &[Vert2d],
     ) -> (Vec<Edge<T>>, Vec<Vert2d>) {
         let mut edges = vec![Edge::default(); all_edges.len()];
-        for (&edg, &i_edg) in all_edges {
-            edges[i_edg] = edg;
+        for (edg, i_edg) in all_edges {
+            edges[i_edg] = *edg;
         }
 
         let ids = sort_elem_min_ids(edges.iter().copied());

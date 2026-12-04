@@ -1,18 +1,18 @@
 use core::iter::once;
 
 use crate::mesh::{
-    Edge, Idx, Mesh, QuadraticEdge, QuadraticTetrahedron, QuadraticTriangle, Simplex, SortedMap,
-    Tetrahedron, Triangle, Vertex,
+    DenseSortedMap, Edge, Idx, Mesh, QuadraticEdge, QuadraticTetrahedron, QuadraticTriangle,
+    Simplex, Tetrahedron, Triangle, Vertex,
 };
 
 fn get_midpoint(
-    edges: &SortedMap<Edge<impl Idx>, usize>,
+    edges: &DenseSortedMap<Edge<impl Idx>>,
     offset: usize,
     t: impl Simplex,
     i0: usize,
     i1: usize,
 ) -> usize {
-    *edges
+    edges
         .get(&Edge::new(t.get(i0), t.get(i1)).sorted())
         .unwrap()
         + offset
@@ -27,7 +27,7 @@ pub fn to_quadratic_edge_mesh<const D: usize, T: Idx, M: Mesh<D, C = QuadraticEd
     let mut res = M::empty();
     res.add_verts(msh.verts());
     let mut new_verts = vec![Vertex::zeros(); edges.len()];
-    for (&e, &i) in &edges {
+    for (e, i) in &edges {
         new_verts[i] = 0.5 * (msh.vert(e.get(0)) + msh.vert(e.get(1)));
     }
     res.add_verts(new_verts.iter().copied());
@@ -59,7 +59,7 @@ pub fn to_quadratic_triangle_mesh<
     let mut res = M::empty();
     res.add_verts(msh.verts());
     let mut new_verts = vec![Vertex::zeros(); edges.len()];
-    for (&e, &i) in &edges {
+    for (e, i) in &edges {
         new_verts[i] = 0.5 * (msh.vert(e.get(0)) + msh.vert(e.get(1)));
     }
     res.add_verts(new_verts.iter().copied());
@@ -102,7 +102,7 @@ pub fn to_quadratic_tetrahedron_mesh<T: Idx, M: Mesh<3, C = QuadraticTetrahedron
     res.add_verts(msh.verts());
 
     let mut new_verts = vec![Vertex::zeros(); edges.len()];
-    for (&e, &i) in &edges {
+    for (e, i) in &edges {
         new_verts[i] = 0.5 * (msh.vert(e.get(0)) + msh.vert(e.get(1)));
     }
     res.add_verts(new_verts.iter().copied());
