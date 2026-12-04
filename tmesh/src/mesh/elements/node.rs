@@ -6,7 +6,7 @@ use std::fmt::Debug;
 use std::ops::Index;
 
 /// Node
-#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug, Ord, PartialOrd)]
 pub struct Node<T: Idx>(pub(crate) [T; 1]);
 
 impl<T: Idx> Node<T> {
