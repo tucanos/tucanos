@@ -538,21 +538,22 @@ impl Geometry<3> for CylinderGeometry {
                 }
                 _ => panic!("Unknown tag {tag:?}"),
             },
-            1 => match tag.1 {
-                2 => {
+            // Edge tags are assigned in `all_faces` iteration order, which is an
+            // implementation detail, so pick the cap based on the position
+            // instead of the tag number.
+            1 => {
+                if z < 0.5 {
                     pt[2] = 0.0;
                     pt[0] *= self.0 / r_xy;
                     pt[1] *= self.0 / r_xy;
                     libm::hypot(r_xy - self.0, z)
-                }
-                1 => {
+                } else {
                     pt[2] = 1.0;
                     pt[0] *= self.0 / r_xy;
                     pt[1] *= self.0 / r_xy;
                     libm::hypot(r_xy - self.0, z - 1.0)
                 }
-                _ => panic!("Unknown tag {tag:?}"),
-            },
+            }
             _ => panic!("Unknown tag {tag:?}"),
         }
     }
