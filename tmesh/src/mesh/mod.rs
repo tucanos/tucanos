@@ -777,16 +777,15 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     /// Fix the orientation of elements (so that their volume is >0), return the number of
     /// elements fixed
     fn fix_elems_orientation(&mut self) -> usize {
-        let flg = self
-            .elems()
-            .map(|e| self.gelem(&e).vol() < 0.0)
-            .collect::<Vec<_>>();
-        let n = flg
-            .iter()
+        let to_invert = self
+            .par_elems()
             .enumerate()
-            .filter(|(_, f)| **f)
-            .map(|(i, _)| self.invert_elem(i))
-            .count();
+            .filter_map(|(i, e)| (self.gelem(&e).vol() < 0.0).then_some(i))
+            .collect::<Vec<_>>();
+        let n = to_invert.len();
+        for i in to_invert {
+            self.invert_elem(i);
+        }
         debug!("{n} elems reoriented");
         n
     }
