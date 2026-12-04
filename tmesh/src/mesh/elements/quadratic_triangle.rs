@@ -12,7 +12,7 @@ use std::fmt::Debug;
 use std::ops::Index;
 
 /// Edge
-#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug, Ord, PartialOrd)]
 pub struct QuadraticTriangle<T: Idx>(pub(crate) [T; 6]);
 
 impl<T: Idx> QuadraticTriangle<T> {

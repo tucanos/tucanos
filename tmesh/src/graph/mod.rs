@@ -110,7 +110,7 @@ impl CSRGraph {
     /// Create a new graph explicitely
     #[must_use]
     pub fn new(ptr: Vec<usize>, indices: Vec<usize>) -> Self {
-        let m = indices.iter().copied().max().unwrap();
+        let m = indices.iter().copied().max().unwrap_or(0);
         let mut res = Self {
             ptr,
             indices,
@@ -119,6 +119,23 @@ impl CSRGraph {
         };
         res.sort();
         res
+    }
+
+    /// Create a graph from a CSR layout whose rows are already sorted.
+    ///
+    /// `ptr` must have one entry per row plus one, and `indices` must be
+    /// sorted within each row.
+    #[must_use]
+    pub fn from_sorted(ptr: Vec<usize>, indices: Vec<usize>, m: usize) -> Self {
+        debug_assert_eq!(ptr.first().copied().unwrap_or(0), 0);
+        debug_assert_eq!(ptr.last().copied().unwrap_or(0), indices.len());
+        debug_assert!(ptr.windows(2).all(|w| w[0] <= w[1]));
+        Self {
+            ptr,
+            indices,
+            values: None,
+            m,
+        }
     }
 
     /// Create a graph from edges

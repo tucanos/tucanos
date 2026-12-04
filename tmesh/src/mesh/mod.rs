@@ -27,7 +27,7 @@ use log::{debug, warn};
 use minimeshb::{reader::MeshbReader, writer::MeshbWriter};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rayon::{
-    prelude::{IndexedParallelIterator, ParallelIterator},
+    prelude::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator},
     slice::ParallelSliceMut,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -156,7 +156,325 @@ fn meshb_elems<E: Simplex, const N: usize>(
 }
 
 pub type FixedTags = (FxHashMap<Tag, Tag>, FxHashMap<Tag, twovec::Vec<Tag>>);
-pub type FaceConnectivity<S> = FxHashMap<S, (usize, twovec::Vec<usize>)>;
+
+/// Face connectivity: sorted face keys and the elements touching each face.
+///
+/// The face index is the position in the sorted `keys` array. The incident
+/// elements are stored contiguously in a [`CSRGraph`], so iterating over the
+/// faces and their elements touches memory sequentially.
+#[derive(Debug, Clone)]
+pub struct FaceConnectivity<S: Simplex> {
+    keys: Vec<S>,
+    elems: CSRGraph,
+}
+
+impl<S: Simplex> Default for FaceConnectivity<S> {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            elems: CSRGraph::from_sorted(vec![0], Vec::new(), 0),
+        }
+    }
+}
+
+impl<S: Simplex> FaceConnectivity<S> {
+    /// Number of faces
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Check if the connectivity is empty
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Get the face index and the elements containing `key`
+    #[must_use]
+    pub fn get(&self, key: &S) -> Option<(usize, &[usize])> {
+        self.keys
+            .binary_search(key)
+            .ok()
+            .map(|i| (i, self.elems.row(i)))
+    }
+
+    /// Check if the connectivity contains `key`
+    #[must_use]
+    pub fn contains_key(&self, key: &S) -> bool {
+        self.keys.binary_search(key).is_ok()
+    }
+
+    /// Iterator over `(face, (face_index, elements))`
+    #[must_use]
+    pub fn iter(&self) -> FaceConnectivityIter<'_, S> {
+        FaceConnectivityIter {
+            keys: self.keys.iter(),
+            elems: &self.elems,
+            i: 0,
+        }
+    }
+
+    /// Iterator over `(face_index, elements)`
+    pub fn values(&self) -> impl ExactSizeIterator<Item = (usize, &[usize])> + '_ {
+        (0..self.len()).map(move |i| (i, self.elems.row(i)))
+    }
+}
+
+/// Iterator over the entries of a [`FaceConnectivity`]
+pub struct FaceConnectivityIter<'a, S: Simplex> {
+    keys: std::slice::Iter<'a, S>,
+    elems: &'a CSRGraph,
+    i: usize,
+}
+
+impl<'a, S: Simplex> Iterator for FaceConnectivityIter<'a, S> {
+    type Item = (&'a S, (usize, &'a [usize]));
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = self.keys.next()?;
+        let i = self.i;
+        self.i += 1;
+        Some((key, (i, self.elems.row(i))))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
+}
+
+impl<S: Simplex> ExactSizeIterator for FaceConnectivityIter<'_, S> {}
+
+impl<'a, S: Simplex> IntoIterator for &'a FaceConnectivity<S> {
+    type Item = (&'a S, (usize, &'a [usize]));
+    type IntoIter = FaceConnectivityIter<'a, S>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Split `data` into contiguous slices ending at each value of `bounds`.
+///
+/// `bounds` must be non-decreasing and its last value must be `data.len()`.
+#[must_use]
+fn split_at_bounds<'a, T>(data: &'a mut [T], bounds: &[usize]) -> Vec<&'a mut [T]> {
+    let mut slices = Vec::with_capacity(bounds.len());
+    let mut rest = data;
+    let mut prev = 0;
+    for &bound in bounds {
+        let (head, tail) = rest.split_at_mut(bound - prev);
+        slices.push(head);
+        rest = tail;
+        prev = bound;
+    }
+    debug_assert_eq!(rest.len(), 0);
+    slices
+}
+
+/// Sort every vertex bucket and return the number of distinct faces per vertex.
+fn sort_face_buckets<S: Simplex>(
+    bucketed: &mut [(S, usize)],
+    offsets: &[usize],
+    n_verts: usize,
+    vchunk: usize,
+) -> Vec<usize> {
+    let n_vchunks = n_verts.div_ceil(vchunk);
+    let mut n_unique = vec![0usize; n_verts];
+    let bounds = (1..=n_vchunks)
+        .map(|t| offsets[(t * vchunk).min(n_verts)])
+        .collect::<Vec<_>>();
+    let bucket_slices = split_at_bounds(bucketed, &bounds);
+
+    bucket_slices
+        .into_par_iter()
+        .zip(n_unique.par_chunks_mut(vchunk))
+        .enumerate()
+        .for_each(|(t, (slice, unique))| {
+            let v0 = t * vchunk;
+            let v1 = (v0 + vchunk).min(n_verts);
+            let mut rest = slice;
+            for v in v0..v1 {
+                let (bucket, tail) = rest.split_at_mut(offsets[v + 1] - offsets[v]);
+                bucket.sort_unstable();
+                let mut prev: Option<S> = None;
+                let mut count = 0;
+                for &(face, _) in bucket.iter() {
+                    if prev != Some(face) {
+                        count += 1;
+                        prev = Some(face);
+                    }
+                }
+                unique[v - v0] = count;
+                rest = tail;
+            }
+            debug_assert_eq!(rest.len(), 0);
+        });
+
+    n_unique
+}
+
+/// Write the sorted keys, element offsets and element ids.
+fn write_face_connectivity<S: Simplex>(
+    bucketed: &[(S, usize)],
+    offsets: &[usize],
+    face_offsets: &[usize],
+    n_verts: usize,
+    n_faces: usize,
+    vchunk: usize,
+) -> (Vec<S>, Vec<usize>, Vec<usize>) {
+    let n_vchunks = n_verts.div_ceil(vchunk);
+    let face_bounds = (1..=n_vchunks)
+        .map(|t| face_offsets[(t * vchunk).min(n_verts)])
+        .collect::<Vec<_>>();
+    let bounds = (1..=n_vchunks)
+        .map(|t| offsets[(t * vchunk).min(n_verts)])
+        .collect::<Vec<_>>();
+
+    let mut keys = vec![S::default(); n_faces];
+    let mut ptr = vec![0usize; n_faces + 1];
+    let mut elems = vec![0usize; bucketed.len()];
+
+    let key_slices = split_at_bounds(&mut keys, &face_bounds);
+    let ptr_slices = split_at_bounds(&mut ptr[..n_faces], &face_bounds);
+    let elem_slices = split_at_bounds(&mut elems, &bounds);
+
+    key_slices
+        .into_par_iter()
+        .zip(ptr_slices)
+        .zip(elem_slices)
+        .enumerate()
+        .for_each(|(t, ((key_slice, ptr_slice), elem_slice))| {
+            let v0 = t * vchunk;
+            let v1 = (v0 + vchunk).min(n_verts);
+            let elem_base = offsets[v0];
+            let mut local_fo = 0;
+            for v in v0..v1 {
+                let mut prev: Option<S> = None;
+                for i in offsets[v]..offsets[v + 1] {
+                    let (face, i_elem) = bucketed[i];
+                    if prev != Some(face) {
+                        key_slice[local_fo] = face;
+                        ptr_slice[local_fo] = i;
+                        local_fo += 1;
+                        prev = Some(face);
+                    }
+                    elem_slice[i - elem_base] = i_elem;
+                }
+            }
+            debug_assert_eq!(local_fo, key_slice.len());
+        });
+    ptr[n_faces] = bucketed.len();
+
+    (keys, ptr, elems)
+}
+
+/// Build the face connectivity of `mesh`.
+///
+/// Faces are grouped by their smallest vertex with a counting sort, and each
+/// group is then sorted on its own. Since a vertex only touches a few faces,
+/// this avoids a full `O(n log n)` sort of all the faces. The mesh traversal,
+/// bucket sort and output are parallelized over chunks of elements or vertices.
+fn faces_from_mesh<const D: usize, M: Mesh<D>>(
+    mesh: &M,
+) -> FaceConnectivity<<M::C as Simplex>::FACE> {
+    let n_verts = mesh.n_verts();
+    let n_elems = mesh.n_elems();
+    let n = n_elems * <M::C as Simplex>::N_FACES;
+    if n == 0 {
+        return FaceConnectivity::default();
+    }
+
+    let n_threads = rayon::current_num_threads().max(1);
+    let n_chunks = n_threads.min(n_elems).max(1);
+    let chunk_len = n_elems.div_ceil(n_chunks);
+
+    // Count the faces per smallest vertex in parallel, then sum the counts.
+    let chunk_counts = (0..n_chunks)
+        .into_par_iter()
+        .map(|c| {
+            let start = c * chunk_len;
+            let end = ((c + 1) * chunk_len).min(n_elems);
+            let mut counts = vec![0usize; n_verts];
+            for i_elem in start..end {
+                for f in mesh.elem(i_elem).faces() {
+                    counts[f.into_iter().min().unwrap()] += 1;
+                }
+            }
+            counts
+        })
+        .collect::<Vec<_>>();
+
+    let mut offsets = vec![0usize; n_verts + 1];
+    for v in 0..n_verts {
+        let count = chunk_counts.iter().map(|c| c[v]).sum::<usize>();
+        offsets[v + 1] = offsets[v] + count;
+    }
+
+    let mut bucketed = vec![(<M::C as Simplex>::FACE::default(), 0usize); n];
+
+    // Split every vertex bucket into disjoint per-chunk ranges in a single pass
+    // over `bucketed`. `split_at_mut` yields provably disjoint mutable slices,
+    // which are grouped so each chunk owns one slice per vertex. Each chunk can
+    // then scatter into its own slices without aliasing another chunk's data,
+    // and no raw pointers are needed.
+    let mut chunk_slices = (0..n_chunks)
+        .map(|_| Vec::with_capacity(n_verts))
+        .collect::<Vec<_>>();
+    {
+        let mut rest = &mut bucketed[..];
+        for v in 0..n_verts {
+            let (bucket, tail) = rest.split_at_mut(offsets[v + 1] - offsets[v]);
+            rest = tail;
+            let mut bucket_rest = bucket;
+            for (c, counts) in chunk_counts.iter().enumerate() {
+                let (head, bucket_tail) = bucket_rest.split_at_mut(counts[v]);
+                chunk_slices[c].push(head);
+                bucket_rest = bucket_tail;
+            }
+            debug_assert_eq!(bucket_rest.len(), 0);
+        }
+        debug_assert_eq!(rest.len(), 0);
+    }
+    drop(chunk_counts);
+
+    chunk_slices
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(c, mut slices)| {
+            let start = c * chunk_len;
+            let end = ((c + 1) * chunk_len).min(n_elems);
+            let mut cursors = vec![0usize; n_verts];
+            for i_elem in start..end {
+                for f in mesh.elem(i_elem).faces() {
+                    let face = f.sorted();
+                    let v = face.get(0);
+                    slices[v][cursors[v]] = (face, i_elem);
+                    cursors[v] += 1;
+                }
+            }
+            for v in 0..n_verts {
+                debug_assert_eq!(cursors[v], slices[v].len());
+            }
+        });
+
+    let vchunk = n_verts.div_ceil(4 * n_threads).max(1);
+    let n_unique = sort_face_buckets(&mut bucketed, &offsets, n_verts, vchunk);
+
+    let mut face_offsets = vec![0usize; n_verts + 1];
+    for v in 0..n_verts {
+        face_offsets[v + 1] = face_offsets[v] + n_unique[v];
+    }
+    let n_faces = face_offsets[n_verts];
+
+    let (keys, ptr, elems) =
+        write_face_connectivity(&bucketed, &offsets, &face_offsets, n_verts, n_faces, vchunk);
+
+    FaceConnectivity {
+        keys,
+        elems: CSRGraph::from_sorted(ptr, elems, n_elems),
+    }
+}
 /// D-dimensional simplex mesh
 pub trait Mesh<const D: usize>: Send + Sync + Sized {
     type C: Simplex;
@@ -356,28 +674,13 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
 
     /// Computes the connectivity graph of the mesh faces.
     ///
-    /// Returns a map where the keys are the sorted faces, and the values are a tuple:
+    /// Returns the sorted faces with a tuple:
     /// `(face_index, elements)`.
     ///
     /// * `face_index`: A unique, sequential index for the face.
     /// * `elements`: The indices of the elements containing the face.
     fn all_faces(&self) -> FaceConnectivity<<Self::C as Simplex>::FACE> {
-        let approx_n_faces = self.n_elems() + self.n_verts();
-        let mut res: FaceConnectivity<<Self::C as Simplex>::FACE> =
-            FxHashMap::with_capacity_and_hasher(approx_n_faces, FxBuildHasher);
-
-        for (i_elem, elem) in self.elems().enumerate() {
-            for f in elem.faces() {
-                let key = f.sorted();
-                if let Some((_, ids)) = res.get_mut(&key) {
-                    ids.push(i_elem);
-                } else {
-                    let new_id = res.len();
-                    res.insert(key, (new_id, twovec::Vec::with_single(i_elem)));
-                }
-            }
-        }
-        res
+        faces_from_mesh(self)
     }
 
     /// Compute element pairs corresponding to all the internal faces (for partitioning)
