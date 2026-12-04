@@ -1101,13 +1101,31 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
 
     fn check_all_vertices_used(&self) -> Result<()> {
         // all vertices are used in at least one element
-        let mut flg = vec![false; self.n_verts()];
-        for e in self.elems() {
-            for i in e {
-                flg[i] = true;
-            }
-        }
-        let n = flg.iter().filter(|&&x| !x).count();
+        let n_verts = self.n_verts();
+        let n_words = n_verts.div_ceil(64);
+        let used = self
+            .par_elems()
+            .fold(
+                || vec![0u64; n_words],
+                |mut used, e| {
+                    for i in e {
+                        used[i / 64] |= 1u64 << (i % 64);
+                    }
+                    used
+                },
+            )
+            .reduce(
+                || vec![0u64; n_words],
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x |= y;
+                    }
+                    a
+                },
+            );
+        let n = (0..n_verts)
+            .filter(|&i| (used[i / 64] & (1u64 << (i % 64))) == 0)
+            .count();
         if n != 0 {
             return Err(Error::from(&format!(
                 "{n} vertices are not used in any element"
@@ -1121,7 +1139,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
     ) -> Result<()> {
         // indices & element volume
-        for e in self.elems() {
+        self.par_elems().try_for_each(|e| -> Result<()> {
             if !e.into_iter().all(|i| i < self.n_verts()) {
                 return Err(Error::from("Invalid index in elems"));
             }
@@ -1129,26 +1147,28 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             if ge.vol() < 0.0 {
                 return Err(Error::from("Elem has a <0 volume"));
             }
-        }
-        for f in self.faces() {
+            Ok(())
+        })?;
+        self.par_faces().try_for_each(|f| -> Result<()> {
             if !f.into_iter().all(|i| i < self.n_verts()) {
                 return Err(Error::from("Invalid index in faces"));
             }
             if !all_faces.contains_key(&f.sorted()) {
                 return Err(Error::from("Face belong to no element"));
             }
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
     fn check_volumes(&self) -> Result<()> {
-        for e in self.elems() {
+        self.par_elems().try_for_each(|e| -> Result<()> {
             let ge = self.gelem(&e);
             if ge.vol() < 0.0 {
                 return Err(Error::from(&format!("Elem {e:?} has a <0 volume")));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn check_required_tagged_faces(
@@ -1157,67 +1177,72 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         tagged_faces: &[Option<Tag>],
     ) -> Result<()> {
         // tagged faces
-        for (i_face, (f, (_, ids))) in all_faces.iter().enumerate() {
-            if ids.len() > 1 {
-                let same_tags = ids
-                    .iter()
-                    .skip(1)
-                    .all(|&i| self.etag(i) == self.etag(ids[0]));
-                if (!same_tags || ids.len() > 2) && tagged_faces[i_face].is_none() {
-                    let tags = ids.iter().map(|&i| self.etag(i)).collect::<Vec<_>>();
-                    return Err(Error::from(&format!(
-                        "Internal boundary face {f:?} not tagged (elems = {ids:?}, tags = {tags:?})"
-                    )));
+        all_faces
+            .par_iter()
+            .enumerate()
+            .try_for_each(|(i_face, (f, (_, ids)))| -> Result<()> {
+                if ids.len() > 1 {
+                    let same_tags = ids
+                        .iter()
+                        .skip(1)
+                        .all(|&i| self.etag(i) == self.etag(ids[0]));
+                    if (!same_tags || ids.len() > 2) && tagged_faces[i_face].is_none() {
+                        let tags = ids.iter().map(|&i| self.etag(i)).collect::<Vec<_>>();
+                        return Err(Error::from(&format!(
+                            "Internal boundary face {f:?} not tagged (elems = {ids:?}, tags = {tags:?})"
+                        )));
+                    }
+                } else if tagged_faces[i_face].is_none() {
+                    return Err(Error::from(&format!("Boundary face {f:?} not tagged")));
                 }
-            } else if tagged_faces[i_face].is_none() {
-                return Err(Error::from(&format!("Boundary face {f:?} not tagged")));
-            }
-        }
-        Ok(())
+                Ok(())
+            })
     }
 
     fn check_face_orientation_and_internal_tags(
         &self,
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
     ) -> Result<()> {
-        for (f, t) in self.faces().zip(self.ftags()) {
-            let (_, ids) = all_faces.get(&f.sorted()).unwrap();
-            if ids.len() == 1 && self.elem(ids[0]).faces().all(|f2| !f.is_same(&f2)) {
-                let e = &self.elem(ids[0]);
-                let m = format!(
-                    "Invalid face orientation (topological): elem = {e:?}, \
-                                face = {f:?}, tag = {t}",
-                );
-                return Err(Error::from(&m));
-            }
-
-            // boundary face : check orientation (geometric) if possible
-            if ids.len() == 1 && Self::faces_are_oriented() && Self::C::order() == 1 {
-                let gf = self.gface(&f);
-                let fc = gf.center();
-                let ec = self.gelem(&self.elem(ids[0])).center();
-                let n = gf.normal(None);
-                if n.dot(&(fc - ec)) < 0.0 {
+        self.par_faces()
+            .zip(self.par_ftags())
+            .try_for_each(|(f, t)| -> Result<()> {
+                let (_, ids) = all_faces.get(&f.sorted()).unwrap();
+                if ids.len() == 1 && self.elem(ids[0]).faces().all(|f2| !f.is_same(&f2)) {
+                    let e = &self.elem(ids[0]);
                     let m = format!(
-                        "Invalid face orientation (geometric): center = {fc:?}, normal = {n:?}, \
-                                face = {f:?}, tag = {t}"
+                        "Invalid face orientation (topological): elem = {e:?}, \
+                                face = {f:?}, tag = {t}",
                     );
                     return Err(Error::from(&m));
                 }
-            }
-            // internal face : check that there are at least two tags
-            if ids.len() == 2
-                && ids
-                    .iter()
-                    .skip(1)
-                    .all(|&i| self.etag(i) == self.etag(ids[0]))
-            {
-                let fc = self.gface(&f).center();
-                let msg = format!("Tagged face inside the domain: center = {fc:?}");
-                return Err(Error::from(&msg));
-            }
-        }
-        Ok(())
+
+                // boundary face : check orientation (geometric) if possible
+                if ids.len() == 1 && Self::faces_are_oriented() && Self::C::order() == 1 {
+                    let gf = self.gface(&f);
+                    let fc = gf.center();
+                    let ec = self.gelem(&self.elem(ids[0])).center();
+                    let n = gf.normal(None);
+                    if n.dot(&(fc - ec)) < 0.0 {
+                        let m = format!(
+                            "Invalid face orientation (geometric): center = {fc:?}, normal = {n:?}, \
+                                face = {f:?}, tag = {t}"
+                        );
+                        return Err(Error::from(&m));
+                    }
+                }
+                // internal face : check that there are at least two tags
+                if ids.len() == 2
+                    && ids
+                        .iter()
+                        .skip(1)
+                        .all(|&i| self.etag(i) == self.etag(ids[0]))
+                {
+                    let fc = self.gface(&f).center();
+                    let msg = format!("Tagged face inside the domain: center = {fc:?}");
+                    return Err(Error::from(&msg));
+                }
+                Ok(())
+            })
     }
 
     fn check_volume_consistency(
