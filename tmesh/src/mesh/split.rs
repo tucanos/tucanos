@@ -1,10 +1,9 @@
-use super::Edge;
+use super::{Edge, SortedMap};
 use crate::{Tag, mesh::Simplex};
-use rustc_hash::FxHashMap;
 
 pub fn split_edgs<C: Simplex>(
     elems_and_tags: impl ExactSizeIterator<Item = (C, Tag)>,
-    edges: &FxHashMap<Edge<C::T>, usize>,
+    edges: &SortedMap<Edge<C::T>, usize>,
 ) -> (Vec<C>, Vec<Tag>) {
     assert_eq!(C::N_VERTS, 2);
     let new_n_elems = 2 * elems_and_tags.len();
@@ -27,7 +26,7 @@ pub fn split_edgs<C: Simplex>(
 
 pub fn split_tris<C: Simplex>(
     elems_and_tags: impl ExactSizeIterator<Item = (C, Tag)>,
-    edges: &FxHashMap<Edge<C::T>, usize>,
+    edges: &SortedMap<Edge<C::T>, usize>,
 ) -> (Vec<C>, Vec<Tag>) {
     assert_eq!(C::N_VERTS, 3);
 
@@ -63,7 +62,7 @@ pub fn split_tris<C: Simplex>(
 
 pub fn split_tets<C: Simplex>(
     elems_and_tags: impl ExactSizeIterator<Item = (C, Tag)>,
-    edges: &FxHashMap<Edge<C::T>, usize>,
+    edges: &SortedMap<Edge<C::T>, usize>,
 ) -> (Vec<C>, Vec<Tag>) {
     assert_eq!(C::N_VERTS, 4);
 

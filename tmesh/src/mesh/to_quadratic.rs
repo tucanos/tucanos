@@ -1,13 +1,12 @@
 use core::iter::once;
 
 use crate::mesh::{
-    Edge, Idx, Mesh, QuadraticEdge, QuadraticTetrahedron, QuadraticTriangle, Simplex, Tetrahedron,
-    Triangle, Vertex,
+    Edge, Idx, Mesh, QuadraticEdge, QuadraticTetrahedron, QuadraticTriangle, Simplex, SortedMap,
+    Tetrahedron, Triangle, Vertex,
 };
-use rustc_hash::FxHashMap;
 
 fn get_midpoint(
-    edges: &FxHashMap<Edge<impl Idx>, usize>,
+    edges: &SortedMap<Edge<impl Idx>, usize>,
     offset: usize,
     t: impl Simplex,
     i0: usize,
