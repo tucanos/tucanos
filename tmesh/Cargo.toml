@@ -29,6 +29,9 @@ tucanos-vtkio = { path = "../tucanos-vtkio" }
 64bit-tags = []
 argmin = ["dep:argmin", "dep:argmin-math", "dep:argmin-observer-slog"]
 
+[dev-dependencies]
+criterion = { version = "0.7", features = ["html_reports"] }
+
 [lints]
 workspace = true
 
@@ -40,3 +43,7 @@ name = "partition_3d"
 
 [[example]]
 name = "dual_mesh_3d"
+
+[[bench]]
+name = "mesh"
+harness = false
