@@ -9,8 +9,8 @@ use crate::{
 use std::fs::OpenOptions;
 
 /// Triangle mesh in 3d
-pub type BoundaryMesh3d = GenericMesh<3, Triangle<usize>>;
-pub type QuadraticBoundaryMesh3d = GenericMesh<3, QuadraticTriangle<usize>>;
+pub type BoundaryMesh3d = GenericMesh<3, Triangle<u32>>;
+pub type QuadraticBoundaryMesh3d = GenericMesh<3, QuadraticTriangle<u32>>;
 
 /// Create a `Mesh<3, C=Triangle<_>>` of a sphere
 #[must_use]
