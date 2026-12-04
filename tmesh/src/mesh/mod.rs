@@ -220,6 +220,14 @@ impl<S: Simplex> FaceConnectivity<S> {
         }
     }
 
+    /// Parallel iterator over `(face, (face_index, elements))`
+    #[must_use]
+    pub fn par_iter(&self) -> impl IndexedParallelIterator<Item = (&S, (usize, &[usize]))> + '_ {
+        (0..self.len())
+            .into_par_iter()
+            .map(move |i| (&self.keys[i], (i, self.elems.row(i))))
+    }
+
     /// Iterator over `(face_index, elements)`
     pub fn values(&self) -> impl ExactSizeIterator<Item = (usize, &[usize])> + '_ {
         (0..self.len()).map(move |i| (i, self.elems.row(i)))
@@ -931,99 +939,128 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
 
         let mut used_tags = self.ftags().collect();
 
-        // check that the tagged internal faces with the same tag separate the
-        // same element tags
-        let mut existing: FxHashMap<Tag, twovec::Vec<Tag>> = FxHashMap::with_hasher(FxBuildHasher);
-        for (_, (i_face, ids)) in all_faces {
-            if ids.len() > 1 {
-                let tags = ids.iter().map(|&i| self.etag(i)).collect::<FxHashSet<_>>();
-                if tags.len() > 1
-                    && let Some(tag) = tagged_faces[i_face]
-                {
-                    let mut tmp = tags.into_iter().collect::<Vec<_>>();
-                    tmp.sort_unstable();
-                    let mut tags = twovec::Vec::new();
-                    for t in tmp {
-                        tags.push(t);
-                    }
-                    if let Some(tmp) = existing.get(&tag) {
-                        if tmp.len() != tags.len()
-                            || tmp.iter().zip(tags.iter()).any(|(&a, &b)| a != b)
-                        {
-                            warn!(
-                                "Internal faces tagged {tag} separate elements with tags {:?} and {:?}",
-                                tmp.iter().collect::<Vec<_>>(),
-                                tags.iter().collect::<Vec<_>>()
-                            );
-                        }
-                    } else {
-                        existing.insert(tag, tags);
-                    }
+        self.warn_inconsistent_internal_face_tags(all_faces, tagged_faces);
+
+        // Find the untagged internal faces in parallel, then add them in face
+        // order so that the assigned tags stay deterministic.
+        let untagged = all_faces
+            .par_iter()
+            .filter_map(|(f, (i_face, ids))| {
+                if ids.len() <= 1 {
+                    return None;
                 }
-            }
-        }
-
-        // add untagged internal faces
-        let mut n = 0;
-        for (f, (i_face, ids)) in all_faces {
-            if ids.len() > 1 {
                 let tags = ids.iter().map(|&i| self.etag(i)).collect::<FxHashSet<_>>();
-                if (tags.len() > 1 || ids.len() > 2) && tagged_faces[i_face].is_none() {
-                    if ids.len() > 2 && ids.len() != tags.len() {
-                        unimplemented!("ids = {ids:?}, tags = {tags:?}");
-                    }
-                    n += 1;
-                    let mut tmp = tags.into_iter().collect::<Vec<_>>();
-                    let mut f = *f;
-                    if tmp.len() == 2 && ids.len() == 2 {
-                        // Ensure correct face orientation
-                        let i0 = ids[0];
-                        let i1 = ids[1];
-                        let i = if self.etag(i0) < self.etag(i1) {
-                            i0
-                        } else {
-                            i1
-                        };
-                        let e = self.elem(i);
-                        let mut ok = false;
-                        for f2 in e.faces() {
-                            if f2.sorted().is_same(&f) {
-                                f = f2;
-                                ok = true;
-                                break;
-                            }
-                        }
-                        assert!(ok);
-                    }
-                    tmp.sort_unstable();
-
-                    let mut tags = twovec::Vec::new();
-                    for t in tmp {
-                        tags.push(t);
-                    }
-                    let mut found = false;
-                    for (t, tmp) in &res {
-                        if tmp.len() == tags.len()
-                            && tmp.iter().zip(tags.iter()).all(|(&a, &b)| a == b)
-                        {
-                            self.add_faces(std::iter::once(f), std::iter::once(*t));
-                            tagged_faces[i_face] = Some(*t);
-                            found = true;
+                if !(tags.len() > 1 || ids.len() > 2) || tagged_faces[i_face].is_some() {
+                    return None;
+                }
+                if ids.len() > 2 && ids.len() != tags.len() {
+                    unimplemented!("ids = {ids:?}, tags = {tags:?}");
+                }
+                let mut tmp = tags.into_iter().collect::<Vec<_>>();
+                let mut f = *f;
+                if tmp.len() == 2 && ids.len() == 2 {
+                    // Ensure correct face orientation
+                    let i0 = ids[0];
+                    let i1 = ids[1];
+                    let i = if self.etag(i0) < self.etag(i1) {
+                        i0
+                    } else {
+                        i1
+                    };
+                    let e = self.elem(i);
+                    let mut ok = false;
+                    for f2 in e.faces() {
+                        if f2.sorted().is_same(&f) {
+                            f = f2;
+                            ok = true;
                             break;
                         }
                     }
-                    if !found {
-                        let tag = Self::find_tag(&mut used_tags);
-                        res.insert(tag, tags);
-                        self.add_faces(std::iter::once(f), std::iter::once(tag));
-                        tagged_faces[i_face] = Some(tag);
-                    }
+                    assert!(ok);
+                }
+                tmp.sort_unstable();
+
+                let mut tags = twovec::Vec::new();
+                for t in tmp {
+                    tags.push(t);
+                }
+                Some((i_face, f, tags))
+            })
+            .collect::<Vec<_>>();
+
+        let mut n = 0;
+        let mut new_faces = Vec::with_capacity(untagged.len());
+        let mut new_tags = Vec::with_capacity(untagged.len());
+        for (i_face, f, tags) in untagged {
+            n += 1;
+            let mut found = false;
+            for (t, tmp) in &res {
+                if tmp.len() == tags.len() && tmp.iter().zip(tags.iter()).all(|(&a, &b)| a == b) {
+                    new_faces.push(f);
+                    new_tags.push(*t);
+                    tagged_faces[i_face] = Some(*t);
+                    found = true;
+                    break;
                 }
             }
+            if !found {
+                let tag = Self::find_tag(&mut used_tags);
+                res.insert(tag, tags);
+                new_faces.push(f);
+                new_tags.push(tag);
+                tagged_faces[i_face] = Some(tag);
+            }
+        }
+        if !new_faces.is_empty() {
+            self.add_faces(new_faces.into_iter(), new_tags.into_iter());
         }
         debug!("tagged {n} internal faces");
 
         res
+    }
+
+    /// Warn when internal faces that already have the same tag separate
+    /// elements with different tag pairs.
+    fn warn_inconsistent_internal_face_tags(
+        &self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+        tagged_faces: &[Option<Tag>],
+    ) {
+        let tagged_internal = all_faces
+            .par_iter()
+            .filter_map(|(_, (i_face, ids))| {
+                if ids.len() > 1 {
+                    let tags = ids.iter().map(|&i| self.etag(i)).collect::<FxHashSet<_>>();
+                    if tags.len() > 1
+                        && let Some(tag) = tagged_faces[i_face]
+                    {
+                        let mut tmp = tags.into_iter().collect::<Vec<_>>();
+                        tmp.sort_unstable();
+                        let mut tags = twovec::Vec::new();
+                        for t in tmp {
+                            tags.push(t);
+                        }
+                        return Some((tag, tags));
+                    }
+                }
+                None
+            })
+            .collect::<Vec<_>>();
+
+        let mut existing: FxHashMap<Tag, twovec::Vec<Tag>> = FxHashMap::with_hasher(FxBuildHasher);
+        for (tag, tags) in tagged_internal {
+            if let Some(tmp) = existing.get(&tag) {
+                if tmp.len() != tags.len() || tmp.iter().zip(tags.iter()).any(|(&a, &b)| a != b) {
+                    warn!(
+                        "Internal faces tagged {tag} separate elements with tags {:?} and {:?}",
+                        tmp.iter().collect::<Vec<_>>(),
+                        tags.iter().collect::<Vec<_>>()
+                    );
+                }
+            } else {
+                existing.insert(tag, tags);
+            }
+        }
     }
 
     /// Check the mesh validity
