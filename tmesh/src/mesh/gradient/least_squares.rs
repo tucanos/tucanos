@@ -5,7 +5,6 @@ use rayon::{
     iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelIterator},
     slice::ParallelSliceMut,
 };
-use rustc_hash::FxHashSet;
 
 /// Weighted least-squares derivative reconstruction with SVD preconditioning.
 ///
@@ -302,6 +301,25 @@ fn fix_not_computed(
     false
 }
 
+/// Neighbors of vertex `i` for a second-order least-squares stencil.
+///
+/// The rows of `v2v` are sorted and contain no duplicates. The stencil is the
+/// union of the rows of `i` and of its first-order neighbors, excluding `i`.
+fn second_order_neighbors(v2v: &CSRGraph, i: usize) -> Vec<usize> {
+    let first_order = v2v.row(i);
+    let mut neighbors = Vec::with_capacity(first_order.len() * (first_order.len() + 1));
+    neighbors.extend_from_slice(first_order);
+    for &j in first_order {
+        neighbors.extend_from_slice(v2v.row(j));
+    }
+    neighbors.sort_unstable();
+    neighbors.dedup();
+    if let Some(pos) = neighbors.iter().position(|&j| j == i) {
+        neighbors.remove(pos);
+    }
+    neighbors
+}
+
 /// Compute the gradient of a field defined of the mesh vertices using weighted
 /// least squares
 pub fn gradient<const D: usize, M: Mesh<D>>(
@@ -327,16 +345,8 @@ where
             } else {
                 let x = msh.vert(i);
                 let first_order_neighbors = v2v.row(i);
-                let mut neighbors = first_order_neighbors
-                    .iter()
-                    .copied()
-                    .collect::<FxHashSet<_>>();
-                if order == 2 {
-                    for &i in first_order_neighbors {
-                        neighbors.extend(v2v.row(i).iter().copied());
-                    }
-                    neighbors.remove(&i);
-                }
+                let second_order = (order == 2).then(|| second_order_neighbors(v2v, i));
+                let neighbors = second_order.as_deref().unwrap_or(first_order_neighbors);
                 let dx = neighbors.iter().map(|&j| msh.vert(j) - x);
                 if let Ok(ls) = LeastSquaresGradient::new(order, weight, dx) {
                     let df = neighbors.iter().map(|&j| f[j] - f[i]);
@@ -382,15 +392,7 @@ where
                 *fail = true;
             } else {
                 let x = msh.vert(i);
-                let first_order_neighbors = v2v.row(i);
-                let mut neighbors = first_order_neighbors
-                    .iter()
-                    .copied()
-                    .collect::<FxHashSet<_>>();
-                for &j in first_order_neighbors {
-                    neighbors.extend(v2v.row(j).iter().copied());
-                }
-                neighbors.remove(&i);
+                let neighbors = second_order_neighbors(v2v, i);
                 let dx = neighbors.iter().map(|&j| msh.vert(j) - x);
                 if let Ok(ls) = LeastSquaresGradient::new(2, weight, dx) {
                     let df = neighbors.iter().map(|&j| f[j] - f[i]);
@@ -431,16 +433,8 @@ where
         if !flg[i] {
             let x = msh.vert(i);
             let first_order_neighbors = v2v.row(i);
-            let mut neighbors = first_order_neighbors
-                .iter()
-                .copied()
-                .collect::<FxHashSet<_>>();
-            if order == 2 {
-                for &i in first_order_neighbors {
-                    neighbors.extend(v2v.row(i).iter().copied());
-                }
-                neighbors.remove(&i);
-            }
+            let second_order = (order == 2).then(|| second_order_neighbors(v2v, i));
+            let neighbors = second_order.as_deref().unwrap_or(first_order_neighbors);
             let dx = neighbors.iter().map(|&j| msh.vert(j) - x);
             if let Ok(ls) = LeastSquaresGradient::new(order, weight, dx) {
                 let df = neighbors.iter().map(|&j| f[j] - f[i]);
