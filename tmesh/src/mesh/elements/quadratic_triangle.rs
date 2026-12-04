@@ -711,7 +711,7 @@ mod tests {
     };
 
     fn to_linear_mesh(ge: &QuadraticGTriangle<3>, n_splits: u32) -> BoundaryMesh3d {
-        let faces: [crate::mesh::Edge<usize>; 0] = [];
+        let faces: [crate::mesh::Edge<u32>; 0] = [];
         let ftags: [crate::Tag; 0] = [];
         let mut msh = BoundaryMesh3d::from_slices(
             &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],

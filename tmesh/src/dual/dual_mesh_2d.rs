@@ -604,7 +604,7 @@ mod tests {
             [3, 7, 6],
         ];
 
-        let mut msh = Mesh2d::from_slices::<_, _, Edge<usize>>(&verts, &elems, &[1; 6], &[], &[]);
+        let mut msh = Mesh2d::from_slices::<_, _, Edge<u32>>(&verts, &elems, &[1; 6], &[], &[]);
         msh.fix().unwrap();
         for _ in 0..3 {
             msh = msh.split();

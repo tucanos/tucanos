@@ -228,8 +228,8 @@ pub fn quadratic_ball_mesh<M: Mesh<3, C = QuadraticTetrahedron<impl Idx>>>(r: f6
 }
 
 /// Tetrahedron mesh in 3d
-pub type Mesh3d = GenericMesh<3, Tetrahedron<usize>>;
-pub type QuadraticMesh3d = GenericMesh<3, QuadraticTetrahedron<usize>>;
+pub type Mesh3d = GenericMesh<3, Tetrahedron<u32>>;
+pub type QuadraticMesh3d = GenericMesh<3, QuadraticTetrahedron<u32>>;
 
 #[cfg(test)]
 mod tests {
@@ -880,7 +880,10 @@ mod tests {
         for (i, &v) in f.iter().enumerate() {
             f_res[i] = if v == 0.0 { 1e-12 } else { v };
         }
-        let split_verts = split_edgs.values().copied().collect::<FxHashSet<usize>>();
+        let split_verts = split_edgs
+            .values()
+            .map(|&v| v as usize)
+            .collect::<FxHashSet<usize>>();
         for (elem, tag) in res.elems().zip(res.etags()) {
             let (mut n_pos, mut n_neg) = (0, 0);
             for i in elem {
