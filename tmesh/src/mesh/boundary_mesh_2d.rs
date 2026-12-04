@@ -7,8 +7,8 @@ use crate::{
 };
 
 /// Edge mesh in 2d
-pub type BoundaryMesh2d = GenericMesh<2, Edge<usize>>;
-pub type QuadraticBoundaryMesh2d = GenericMesh<2, QuadraticEdge<usize>>;
+pub type BoundaryMesh2d = GenericMesh<2, Edge<u32>>;
+pub type QuadraticBoundaryMesh2d = GenericMesh<2, QuadraticEdge<u32>>;
 
 /// Create a `Mesh<2, C=Edge<_>>` of a circle
 #[must_use]

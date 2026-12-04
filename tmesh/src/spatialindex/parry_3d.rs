@@ -323,17 +323,19 @@ pub mod tests {
             coords.push([r_out * libm::cos(theta), r_out * libm::sin(theta), 0.0]);
         }
 
-        let mut tris = Vec::with_capacity(2 * n);
+        let mut tris: Vec<[u32; 3]> = Vec::with_capacity(2 * n);
         for i in 0..n - 1 {
+            let i = i as u32;
             tris.push([2 * i, 2 * i + 1, 2 * i + 2]);
             tris.push([2 * i + 2, 2 * i + 1, 2 * i + 3]);
         }
-        tris.push([2 * n - 2, 2 * n - 1, 0]);
-        tris.push([0, 2 * n - 1, 1]);
+        let n32 = n as u32;
+        tris.push([2 * n32 - 2, 2 * n32 - 1, 0]);
+        tris.push([0, 2 * n32 - 1, 1]);
 
         let tri_tags = vec![1; 2 * n];
 
-        let faces: Vec<crate::mesh::Edge<usize>> = Vec::new();
+        let faces: Vec<crate::mesh::Edge<u32>> = Vec::new();
         let ftags: Vec<crate::Tag> = Vec::new();
         let msh = BoundaryMesh3d::from_slices(&coords, &tris, &tri_tags, &faces, &ftags);
         // msh.write_vtk("dbg.vtu", None, None);

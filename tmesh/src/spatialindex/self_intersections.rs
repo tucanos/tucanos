@@ -69,7 +69,7 @@ pub fn find_self_intersections(msh: &BoundaryMesh3d) -> Vec<(usize, usize)> {
 }
 
 /// Helper function to ignore triangles that share vertices
-fn share_vertices(t1: &[usize], t2: &[usize]) -> bool {
+fn share_vertices(t1: &[u32], t2: &[u32]) -> bool {
     for &v1 in t1 {
         for &v2 in t2 {
             if v1 == v2 {

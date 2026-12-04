@@ -409,7 +409,7 @@ mod tests {
             mesh.fix().unwrap();
 
             let mut bdy_flag = vec![false; mesh.n_verts()];
-            for i in mesh.boundary::<GenericMesh<2, Node<usize>>>().1 {
+            for i in mesh.boundary::<GenericMesh<2, Node<u32>>>().1 {
                 bdy_flag[i] = true;
             }
 
@@ -512,14 +512,14 @@ mod tests {
 
         let elems = mesh.elems().collect::<Vec<_>>();
         let etags = mesh.etags().collect::<Vec<_>>();
-        let faces: [Edge<usize>; 0] = [];
+        let faces: [Edge<u32>; 0] = [];
         let ftags: [crate::Tag; 0] = [];
-        let mut surf: GenericMesh<3, Triangle<usize>> =
+        let mut surf: GenericMesh<3, Triangle<u32>> =
             GenericMesh::from_slices(&verts, &elems, &etags, &faces, &ftags);
         // Get the indices of boundary vertices
         surf.fix().unwrap();
         let mut bdy_flag = vec![false; surf.n_verts()];
-        for i in surf.boundary::<GenericMesh<3, Edge<usize>>>().1 {
+        for i in surf.boundary::<GenericMesh<3, Edge<u32>>>().1 {
             bdy_flag[i] = true;
         }
 
@@ -574,9 +574,9 @@ mod tests {
 
         let elems = mesh.elems().collect::<Vec<_>>();
         let etags = mesh.etags().collect::<Vec<_>>();
-        let faces: [Edge<usize>; 0] = [];
+        let faces: [Edge<u32>; 0] = [];
         let ftags: [crate::Tag; 0] = [];
-        let mut surf: GenericMesh<3, Triangle<usize>> =
+        let mut surf: GenericMesh<3, Triangle<u32>> =
             GenericMesh::from_slices(&verts, &elems, &etags, &faces, &ftags);
         surf.fix().unwrap();
 
@@ -629,9 +629,9 @@ mod tests {
 
         let elems = mesh.elems().collect::<Vec<_>>();
         let etags = mesh.etags().collect::<Vec<_>>();
-        let faces: [Edge<usize>; 0] = [];
+        let faces: [Edge<u32>; 0] = [];
         let ftags: [crate::Tag; 0] = [];
-        let mut surf: GenericMesh<3, Triangle<usize>> =
+        let mut surf: GenericMesh<3, Triangle<u32>> =
             GenericMesh::from_slices(&verts, &elems, &etags, &faces, &ftags);
         surf.fix().unwrap();
 
