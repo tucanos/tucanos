@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap;
 use sorted_vec::SortedVec;
 use std::{fs::File, io::Write, time::Instant};
 use tmesh::Vertex;
-use tmesh::mesh::{Edge, GSimplex, GenericMesh, Mesh, Simplex, get_face_to_elem};
+use tmesh::mesh::{Edge, FaceConnectivity, GSimplex, GenericMesh, Mesh, Simplex};
 
 /// Vertex information
 #[derive(Debug)]
@@ -417,14 +417,14 @@ impl<const D: usize, C: Simplex, M: Metric<D>> Remesher<D, C, M> {
             etags.push(e.tag);
         }
 
-        let f2e = get_face_to_elem(elems.iter().copied());
+        let f2e = FaceConnectivity::from_elems(elems.iter().copied());
         let mut faces = Vec::new();
         let mut ftags = Vec::new();
 
         for (face, &ftag) in &self.tagged_faces {
             let face = C::FACE::from_iter(face.into_iter().map(|i| *vidx.get(&i).unwrap()));
             let face = face.sorted();
-            let iels = f2e.get(&face).unwrap();
+            let (_, iels) = f2e.get(&face).unwrap();
             if iels.len() == 1 {
                 // Orient the face outwards
                 let elem = elems[iels[0]];

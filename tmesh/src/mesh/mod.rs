@@ -58,7 +58,7 @@ pub use elements::{
         AdativeBoundsQuadraticTetrahedron, QuadraticGTetrahedron, QuadraticTetrahedron,
     },
     quadratic_triangle::{AdativeBoundsQuadraticTriangle, QuadraticGTriangle, QuadraticTriangle},
-    simplex::{GSimplex, Simplex, get_face_to_elem},
+    simplex::{GSimplex, Simplex},
     tetrahedron::{GTetrahedron, Tetrahedron},
     to_simplices::{hex2tets, pri2tets, pyr2tets, qua2tris},
     triangle::{GTriangle, Triangle},
@@ -208,6 +208,44 @@ impl<S: Simplex> FaceConnectivity<S> {
     #[must_use]
     pub fn contains_key(&self, key: &S) -> bool {
         self.keys.binary_search(key).is_ok()
+    }
+
+    /// Build a connectivity from the faces of `elems`.
+    ///
+    /// The face of the `i`-th simplex is associated with index `i`. Keys are
+    /// sorted and the indices of the simplices touching a key are ascending.
+    #[must_use]
+    pub fn from_elems<C: Simplex<FACE = S>>(
+        elems: impl IntoIterator<Item = C, IntoIter: ExactSizeIterator>,
+    ) -> Self {
+        let elems = elems.into_iter();
+        let n_elems = elems.len();
+        let mut entries = Vec::with_capacity(n_elems * C::N_FACES);
+        for (i, elem) in elems.enumerate() {
+            for face in elem.faces() {
+                entries.push((face.sorted(), i));
+            }
+        }
+        entries.sort_unstable();
+
+        let mut keys = Vec::new();
+        let mut ptr = Vec::new();
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut prev = None;
+        for (face, i_elem) in entries {
+            if prev != Some(face) {
+                keys.push(face);
+                ptr.push(ids.len());
+                prev = Some(face);
+            }
+            ids.push(i_elem);
+        }
+        ptr.push(ids.len());
+
+        Self {
+            keys,
+            elems: CSRGraph::from_sorted(ptr, ids, n_elems),
+        }
     }
 
     /// Iterator over `(face, (face_index, elements))`
