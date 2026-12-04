@@ -119,3 +119,94 @@ impl<K, V> IntoIterator for SortedMap<K, V> {
         self.keys.into_iter().zip(self.values)
     }
 }
+
+/// Sorted keys with a dense index for each key.
+///
+/// The value of a key is its position in the sorted `keys` array, so unlike
+/// [`SortedMap`] no separate values array is stored.
+#[derive(Debug, Clone)]
+pub struct DenseSortedMap<K> {
+    keys: Vec<K>,
+}
+
+impl<K> Default for DenseSortedMap<K> {
+    fn default() -> Self {
+        Self { keys: Vec::new() }
+    }
+}
+
+impl<K> DenseSortedMap<K> {
+    /// Number of keys
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Check if the map is empty
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Iterator over the sorted keys
+    pub fn keys(&self) -> std::slice::Iter<'_, K> {
+        self.keys.iter()
+    }
+
+    /// Iterator over `(key, index)` pairs
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&K, usize)> + '_ {
+        self.keys.iter().zip(0..self.keys.len())
+    }
+}
+
+impl<K: Ord> DenseSortedMap<K> {
+    /// Create a map from sorted keys.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `keys` is not strictly sorted.
+    #[must_use]
+    pub fn from_sorted(keys: Vec<K>) -> Self {
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+        Self { keys }
+    }
+
+    /// Get the dense index associated with `key`
+    #[must_use]
+    pub fn get(&self, key: &K) -> Option<usize> {
+        self.keys.binary_search(key).ok()
+    }
+
+    /// Check if the map contains `key`
+    #[must_use]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.keys.binary_search(key).is_ok()
+    }
+}
+
+impl<K: Sync> DenseSortedMap<K> {
+    /// Parallel iterator over `(key, index)` pairs
+    #[must_use]
+    pub fn par_iter(&self) -> impl IndexedParallelIterator<Item = (&K, usize)> + '_ {
+        self.keys.par_iter().zip(0..self.keys.len())
+    }
+}
+
+impl<'a, K> IntoIterator for &'a DenseSortedMap<K> {
+    type Item = (&'a K, usize);
+    type IntoIter = std::iter::Zip<std::slice::Iter<'a, K>, std::ops::Range<usize>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.keys.iter().zip(0..self.keys.len())
+    }
+}
+
+impl<K> IntoIterator for DenseSortedMap<K> {
+    type Item = (K, usize);
+    type IntoIter = std::iter::Zip<std::vec::IntoIter<K>, std::ops::Range<usize>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let n = self.keys.len();
+        self.keys.into_iter().zip(0..n)
+    }
+}

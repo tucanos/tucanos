@@ -38,8 +38,8 @@ use crate::{
     Tag, Vert3d,
     dual::poly_mesh::PolyFaceType,
     mesh::{
-        Edge, FaceConnectivity, GEdge, GSimplex, GTetrahedron, GTriangle, Idx, Mesh, Simplex,
-        SortedMap, Tetrahedron, Triangle, sort_elem_min_ids,
+        DenseSortedMap, Edge, FaceConnectivity, GEdge, GSimplex, GTetrahedron, GTriangle, Idx,
+        Mesh, Simplex, Tetrahedron, Triangle, sort_elem_min_ids,
     },
 };
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -136,7 +136,7 @@ impl<T: Idx> DualMesh3d<T> {
 
     fn init_vertices(
         msh: &impl Mesh<3, C = Tetrahedron<T>>,
-        all_edges: &SortedMap<Edge<T>, usize>,
+        all_edges: &DenseSortedMap<Edge<T>>,
         all_faces: &FaceConnectivity<Triangle<T>>,
         t: DualType,
     ) -> VertexBuild3d {
@@ -159,7 +159,7 @@ impl<T: Idx> DualMesh3d<T> {
 
         let vert_idx_edge = |i: usize| i + n_bdy_verts;
         verts.resize(verts.len() + n_edges, Vert3d::zeros());
-        for (&edge, &i_edge) in all_edges {
+        for (edge, i_edge) in all_edges {
             let ge = GEdge::new(&msh.vert(edge.get(0)), &msh.vert(edge.get(1)));
             verts[vert_idx_edge(i_edge)] = ge.center();
         }
@@ -173,7 +173,7 @@ impl<T: Idx> DualMesh3d<T> {
                 }
                 DualCellCenter::Face(e) => {
                     let edge = Edge::new(f.get(e.get(0)), f.get(e.get(1))).sorted();
-                    vert_idx_face[i_face] = vert_idx_edge(all_edges[&edge]);
+                    vert_idx_face[i_face] = vert_idx_edge(all_edges.get(&edge).unwrap());
                 }
             }
         }
@@ -254,7 +254,7 @@ impl<T: Idx> DualMesh3d<T> {
 
     fn build_internal_faces(
         msh: &impl Mesh<3, C = Tetrahedron<T>>,
-        all_edges: &SortedMap<Edge<T>, usize>,
+        all_edges: &DenseSortedMap<Edge<T>>,
         all_faces: &FaceConnectivity<Triangle<T>>,
         vb: &VertexBuild3d,
         poly_to_face_ptr: &[usize],
@@ -267,10 +267,10 @@ impl<T: Idx> DualMesh3d<T> {
                 for edg in f.edges() {
                     let (i_edge, sgn) = if edg.get(0) < edg.get(1) {
                         let tmp = Edge::new(edg.get(0), edg.get(1));
-                        (*all_edges.get(&tmp).unwrap(), 1.0)
+                        (all_edges.get(&tmp).unwrap(), 1.0)
                     } else {
                         let tmp = Edge::new(edg.get(1), edg.get(0));
-                        (*all_edges.get(&tmp).unwrap(), -1.0)
+                        (all_edges.get(&tmp).unwrap(), -1.0)
                     };
 
                     let face = Triangle::new(
@@ -317,7 +317,7 @@ impl<T: Idx> DualMesh3d<T> {
 
     fn build_boundary_faces(
         msh: &impl Mesh<3, C = Tetrahedron<T>>,
-        all_edges: &SortedMap<Edge<T>, usize>,
+        all_edges: &DenseSortedMap<Edge<T>>,
         all_faces: &FaceConnectivity<Triangle<T>>,
         vb: &VertexBuild3d,
         poly_to_face_ptr: &[usize],
@@ -328,7 +328,7 @@ impl<T: Idx> DualMesh3d<T> {
         for (f, tag) in msh.faces().zip(msh.ftags()) {
             let i_face = all_faces.get(&f.sorted()).unwrap().0;
             for edg in f.edges() {
-                let i_edge = all_edges[&Edge::from_iter(edg.sorted())];
+                let i_edge = all_edges.get(&Edge::from_iter(edg.sorted())).unwrap();
                 for (i_v, face) in [
                     (
                         edg.get(0),
@@ -456,12 +456,12 @@ impl<T: Idx> DualMesh3d<T> {
     }
 
     fn collect_edges_and_normals(
-        all_edges: &SortedMap<Edge<T>, usize>,
+        all_edges: &DenseSortedMap<Edge<T>>,
         edge_normals: &[Vert3d],
     ) -> (Vec<Edge<T>>, Vec<Vert3d>) {
         let mut edges = vec![Edge::default(); all_edges.len()];
-        for (&edg, &i_edg) in all_edges {
-            edges[i_edg] = edg;
+        for (edg, i_edg) in all_edges {
+            edges[i_edg] = *edg;
         }
         let ids = sort_elem_min_ids(edges.iter().copied());
         let edges = ids
