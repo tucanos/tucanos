@@ -43,7 +43,6 @@ pub fn reindex<const N: usize>(elems: &[[usize; N]]) -> (Vec<[usize; N]>, FxHash
 pub struct CSRGraph {
     ptr: Vec<usize>,
     indices: Vec<usize>,
-    values: Option<Vec<usize>>,
     m: usize,
 }
 
@@ -75,7 +74,6 @@ impl CSRGraph {
         let mut res = Self {
             ptr: vec![0; nv + 1],
             indices: vec![usize::MAX; n],
-            values: None,
             m: 0,
         };
 
@@ -111,12 +109,7 @@ impl CSRGraph {
     #[must_use]
     pub fn new(ptr: Vec<usize>, indices: Vec<usize>) -> Self {
         let m = indices.iter().copied().max().unwrap_or(0);
-        let mut res = Self {
-            ptr,
-            indices,
-            values: None,
-            m,
-        };
+        let mut res = Self { ptr, indices, m };
         res.sort();
         res
     }
@@ -130,12 +123,7 @@ impl CSRGraph {
         debug_assert_eq!(ptr.first().copied().unwrap_or(0), 0);
         debug_assert_eq!(ptr.last().copied().unwrap_or(0), indices.len());
         debug_assert!(ptr.windows(2).all(|w| w[0] <= w[1]));
-        Self {
-            ptr,
-            indices,
-            values: None,
-            m,
-        }
+        Self { ptr, indices, m }
     }
 
     /// Create a graph from edges
@@ -148,30 +136,21 @@ impl CSRGraph {
     {
         let mut res = Self::set_ptr(edgs.clone(), n_verts);
         res.m = res.n();
+        let mut cursors = res.ptr[..res.n()].to_vec();
 
         for e in edgs {
             let i0 = e[0].try_into().unwrap();
             let i1 = e[1].try_into().unwrap();
             assert!(i0 != usize::MAX);
             assert!(i1 != usize::MAX);
-            let mut ok = false;
-            for j in res.ptr[i0]..res.ptr[i0 + 1] {
-                if res.indices[j] == usize::MAX {
-                    res.indices[j] = i1;
-                    ok = true;
-                    break;
-                }
-            }
-            assert!(ok);
-            let mut ok = false;
-            for j in res.ptr[i1]..res.ptr[i1 + 1] {
-                if res.indices[j] == usize::MAX {
-                    res.indices[j] = i0;
-                    ok = true;
-                    break;
-                }
-            }
-            assert!(ok);
+
+            let j = cursors[i0];
+            cursors[i0] += 1;
+            res.indices[j] = i1;
+
+            let j = cursors[i1];
+            cursors[i1] += 1;
+            res.indices[j] = i0;
         }
         res.sort();
         res
@@ -187,28 +166,20 @@ impl CSRGraph {
     {
         let mut res = Self::set_ptr(elems.clone(), n_verts);
         res.m = elems.len();
-        let mut values = vec![0; res.indices.len()];
+        let mut cursors = res.ptr[..res.n()].to_vec();
 
         for (i, e) in elems.enumerate() {
-            for (v, i_vert) in e
+            for i_vert in e
                 .into_iter()
                 .map(|i| i.try_into().unwrap())
                 .filter(|&i| i != usize::MAX)
-                .enumerate()
             {
-                let start = res.ptr[i_vert];
-                let end = res.ptr[i_vert + 1];
-                let idx = res.indices[start..end]
-                    .iter()
-                    .position(|&x| x == usize::MAX)
-                    .unwrap()
-                    + start;
+                let idx = cursors[i_vert];
+                cursors[i_vert] += 1;
                 res.indices[idx] = i;
-                values[idx] = v;
             }
         }
         res.sort();
-        res.values = Some(values);
         res
     }
 
@@ -248,17 +219,6 @@ impl CSRGraph {
     /// Sequential iterator over the rows
     pub fn rows(&self) -> impl ExactSizeIterator<Item = &[usize]> {
         (0..self.n()).map(|i| self.row(i))
-    }
-
-    /// Sequential iterator over the rows and values
-    #[must_use]
-    pub fn row_and_values(&self, i: usize) -> (&[usize], &[usize]) {
-        let start = self.ptr[i];
-        let end = self.ptr[i + 1];
-        (
-            &self.indices[start..end],
-            &self.values.as_ref().unwrap()[start..end],
-        )
     }
 
     #[must_use]
@@ -358,7 +318,6 @@ impl CSRGraph {
         let m = ids.len();
         let mut ptr = vec![0];
         let mut indices = Vec::new();
-        let mut values = Vec::new();
         // the rows are created in the order of `ids`, with sorted columns
         let mut row = Vec::new();
         for &old_i in &ids {
@@ -366,29 +325,14 @@ impl CSRGraph {
             for k in self.row_ptr(old_i) {
                 let new_j = new_ids[self.indices[k]];
                 if new_j != usize::MAX {
-                    row.push((new_j, k));
+                    row.push(new_j);
                 }
             }
             row.sort_unstable();
-            for &(new_j, k) in &row {
-                indices.push(new_j);
-                if let Some(v) = &self.values {
-                    values.push(v[k]);
-                }
-            }
+            indices.extend_from_slice(&row);
             ptr.push(indices.len());
         }
-        let values = if self.values.is_none() {
-            None
-        } else {
-            Some(values)
-        };
-        Self {
-            ptr,
-            indices,
-            values,
-            m,
-        }
+        Self { ptr, indices, m }
     }
 }
 
@@ -524,13 +468,11 @@ mod tests {
         assert_eq!(g.n(), 4);
         assert_eq!(g.m(), 13);
 
-        let (edgs, vals) = g.row_and_values(0);
+        let edgs = g.row(0);
         assert_eq!(*edgs, [0, 3, 4, 5, 12]);
-        assert_eq!(*vals, [0, 1, 0, 0, 0]);
 
-        let (edgs, vals) = g.row_and_values(1);
+        let edgs = g.row(1);
         assert_eq!(*edgs, [0, 1, 6, 7]);
-        assert_eq!(*vals, [1, 0, 0, 0]);
     }
 
     #[test]
