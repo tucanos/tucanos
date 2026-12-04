@@ -878,6 +878,44 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         next
     }
 
+    /// Collect the distinct tags of `ids` in sorted order.
+    ///
+    /// Faces normally touch one or two elements, so the small vector avoids
+    /// allocating a hash set for every face.
+    fn sorted_unique_tags(ids: &[usize], etag: impl Fn(usize) -> Tag) -> twovec::Vec<Tag> {
+        let mut tags = twovec::Vec::new();
+        for &i in ids {
+            let tag = etag(i);
+            let mut pos = 0;
+            let mut found = false;
+            for (j, &other) in tags.iter().enumerate() {
+                if other == tag {
+                    found = true;
+                    break;
+                }
+                if other < tag {
+                    pos = j + 1;
+                }
+            }
+            if found {
+                continue;
+            }
+
+            let mut sorted = twovec::Vec::new();
+            for (j, &other) in tags.iter().enumerate() {
+                if j == pos {
+                    sorted.push(tag);
+                }
+                sorted.push(other);
+            }
+            if pos == tags.len() {
+                sorted.push(tag);
+            }
+            tags = sorted;
+        }
+        tags
+    }
+
     /// Dense tag array indexed by the face index in `all_faces`.
     ///
     /// Faces that are not stored in the mesh are left to `None`.
@@ -987,16 +1025,15 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                 if ids.len() <= 1 {
                     return None;
                 }
-                let tags = ids.iter().map(|&i| self.etag(i)).collect::<FxHashSet<_>>();
+                let tags = Self::sorted_unique_tags(ids, |i| self.etag(i));
                 if !(tags.len() > 1 || ids.len() > 2) || tagged_faces[i_face].is_some() {
                     return None;
                 }
                 if ids.len() > 2 && ids.len() != tags.len() {
                     unimplemented!("ids = {ids:?}, tags = {tags:?}");
                 }
-                let mut tmp = tags.into_iter().collect::<Vec<_>>();
                 let mut f = *f;
-                if tmp.len() == 2 && ids.len() == 2 {
+                if tags.len() == 2 && ids.len() == 2 {
                     // Ensure correct face orientation
                     let i0 = ids[0];
                     let i1 = ids[1];
@@ -1015,12 +1052,6 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
                         }
                     }
                     assert!(ok);
-                }
-                tmp.sort_unstable();
-
-                let mut tags = twovec::Vec::new();
-                for t in tmp {
-                    tags.push(t);
                 }
                 Some((i_face, f, tags))
             })
@@ -1068,16 +1099,10 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             .par_iter()
             .filter_map(|(_, (i_face, ids))| {
                 if ids.len() > 1 {
-                    let tags = ids.iter().map(|&i| self.etag(i)).collect::<FxHashSet<_>>();
+                    let tags = Self::sorted_unique_tags(ids, |i| self.etag(i));
                     if tags.len() > 1
                         && let Some(tag) = tagged_faces[i_face]
                     {
-                        let mut tmp = tags.into_iter().collect::<Vec<_>>();
-                        tmp.sort_unstable();
-                        let mut tags = twovec::Vec::new();
-                        for t in tmp {
-                            tags.push(t);
-                        }
                         return Some((tag, tags));
                     }
                 }
