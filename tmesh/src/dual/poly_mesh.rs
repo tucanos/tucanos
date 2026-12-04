@@ -679,7 +679,7 @@ impl<const D: usize> SimplePolyMesh<D> {
             for k in 0..<M::C as Simplex>::FACE::N_VERTS {
                 face_to_node[<M::C as Simplex>::FACE::N_VERTS * i_face + k] = f.get(k);
             }
-            for &i_elem in ids.iter() {
+            for &i_elem in ids {
                 // Get the orientation of the face within the element
                 let elem = mesh.elem(i_elem);
                 let mut orient = true;
@@ -701,7 +701,7 @@ impl<const D: usize> SimplePolyMesh<D> {
                     .skip(elem_to_face_ptr[i_elem])
                 {
                     if v.0 == usize::MAX {
-                        *v = (*i_face, orient);
+                        *v = (i_face, orient);
                         ok = true;
                         break;
                     }
@@ -710,9 +710,9 @@ impl<const D: usize> SimplePolyMesh<D> {
             }
 
             if let Some(&tag) = tagged_faces.get(f) {
-                ftags[*i_face] = tag;
+                ftags[i_face] = tag;
             } else {
-                ftags[*i_face] = 0;
+                ftags[i_face] = 0;
             }
         }
 

@@ -165,7 +165,7 @@ impl<T: Idx> DualMesh3d<T> {
         }
 
         let mut vert_idx_face = vec![usize::MAX; n_faces];
-        for (f, &(i_face, _)) in all_faces {
+        for (f, (i_face, _)) in all_faces {
             match Self::get_tri_center(&msh.gface(f), t) {
                 DualCellCenter::Vertex(center) => {
                     vert_idx_face[i_face] = verts.len();
@@ -188,7 +188,7 @@ impl<T: Idx> DualMesh3d<T> {
                 DualCellCenter::Face(f) => {
                     let face =
                         Triangle::new(e.get(f.get(0)), e.get(f.get(1)), e.get(f.get(2))).sorted();
-                    let i_face = all_faces[&face].0;
+                    let i_face = all_faces.get(&face).unwrap().0;
                     vert_idx_elem[i_elem] = vert_idx_face[i_face];
                 }
             }
@@ -263,7 +263,7 @@ impl<T: Idx> DualMesh3d<T> {
         let vert_idx_edge = |i: usize| i + vb.n_bdy_verts;
         for (i_elem, e) in msh.elems().enumerate() {
             for f in e.faces() {
-                let i_face = all_faces[&f.sorted()].0;
+                let i_face = all_faces.get(&f.sorted()).unwrap().0;
                 for edg in f.edges() {
                     let (i_edge, sgn) = if edg.get(0) < edg.get(1) {
                         let tmp = Edge::new(edg.get(0), edg.get(1));
@@ -326,7 +326,7 @@ impl<T: Idx> DualMesh3d<T> {
         let vert_idx_edge = |i: usize| i + vb.n_bdy_verts;
         let vert_ids_bdy = |i: usize| vb.bdy_verts[&i];
         for (f, tag) in msh.faces().zip(msh.ftags()) {
-            let i_face = all_faces[&f.sorted()].0;
+            let i_face = all_faces.get(&f.sorted()).unwrap().0;
             for edg in f.edges() {
                 let i_edge = all_edges[&Edge::from_iter(edg.sorted())];
                 for (i_v, face) in [

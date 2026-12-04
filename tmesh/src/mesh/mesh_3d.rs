@@ -238,7 +238,7 @@ mod tests {
         mesh::{
             AdativeBoundsQuadraticTetrahedron, BoundaryMesh3d, GSimplex, GradientMethod, Mesh,
             Mesh3d, QuadraticBoundaryMesh3d, QuadraticMesh3d, Simplex, SubMesh, bandwidth,
-            box_mesh,
+            box_mesh, get_face_to_elem,
             mesh_3d::ball_mesh,
             partition::{HilbertPartitioner, RCMPartitioner},
             quadratic_ball_mesh,
@@ -257,6 +257,32 @@ mod tests {
 
         let vol = msh.gelems().map(|ge| ge.vol()).sum::<f64>();
         assert_delta!(vol, 1.0, 1e-12);
+    }
+
+    #[test]
+    fn test_all_faces_matches_reference() {
+        let mesh = box_mesh::<Mesh3d>(1.0, 6, 1.0, 5, 1.0, 4).random_shuffle();
+        let reference = get_face_to_elem(mesh.elems());
+
+        let faces = mesh.all_faces();
+        assert_eq!(faces.len(), reference.len());
+
+        // Face indices are the position in the sorted keys.
+        let mut prev = None;
+        for (face, (i_face, ids)) in &faces {
+            if let Some(prev) = prev {
+                assert!(prev < *face, "face keys are not sorted");
+            }
+            prev = Some(*face);
+
+            // Element ids are ascending within each face.
+            assert!(ids.windows(2).all(|w| w[0] < w[1]));
+
+            let expected = reference.get(face).unwrap();
+            assert_eq!(ids.len(), expected.len());
+            assert!(ids.iter().zip(expected.iter()).all(|(a, b)| a == b));
+            assert_eq!(i_face, faces.get(face).unwrap().0);
+        }
     }
 
     #[test]

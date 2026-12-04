@@ -21,6 +21,8 @@ pub trait Simplex:
     + Hash
     + Eq
     + PartialEq
+    + Ord
+    + PartialOrd
     + 'static
 {
     type T: Idx;

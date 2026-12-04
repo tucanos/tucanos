@@ -7,7 +7,7 @@ use std::fmt::Debug;
 use std::ops::Index;
 
 /// Tetrahedron
-#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug, Ord, PartialOrd)]
 pub struct Tetrahedron<T: Idx>([T; 4]);
 
 impl<T: Idx> Tetrahedron<T> {

@@ -11,7 +11,7 @@ use std::fmt::Debug;
 use std::ops::Index;
 
 /// Edge
-#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug, Ord, PartialOrd)]
 pub struct QuadraticTetrahedron<T: Idx>(pub(crate) [T; 10]);
 
 impl<T: Idx> QuadraticTetrahedron<T> {
