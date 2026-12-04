@@ -36,7 +36,10 @@ use super::{DualCellCenter, DualMesh, DualType, PolyMesh, PolyMeshType};
 use crate::{
     Tag, Vert2d,
     dual::poly_mesh::PolyFaceType,
-    mesh::{Edge, GEdge, GSimplex, GTriangle, Idx, Mesh, Simplex, Triangle, sort_elem_min_ids},
+    mesh::{
+        Edge, GEdge, GSimplex, GTriangle, Idx, Mesh, Simplex, SortedMap, Triangle,
+        sort_elem_min_ids,
+    },
 };
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::FxHashMap;
@@ -100,7 +103,7 @@ impl<T: Idx> DualMesh2d<T> {
 
     fn init_vertices(
         msh: &impl Mesh<2, C = Triangle<T>>,
-        all_edges: &FxHashMap<Edge<T>, usize>,
+        all_edges: &SortedMap<Edge<T>, usize>,
         t: DualType,
     ) -> VertexBuild2d {
         let n_edges = all_edges.len();
@@ -182,7 +185,7 @@ impl<T: Idx> DualMesh2d<T> {
 
     fn build_internal_faces(
         msh: &impl Mesh<2, C = Triangle<T>>,
-        all_edges: &FxHashMap<Edge<T>, usize>,
+        all_edges: &SortedMap<Edge<T>, usize>,
         vb: &VertexBuild2d,
         poly_to_face_ptr: &[usize],
         state: &mut FaceBuildState2d<T>,
@@ -229,7 +232,7 @@ impl<T: Idx> DualMesh2d<T> {
 
     fn build_boundary_faces(
         msh: &impl Mesh<2, C = Triangle<T>>,
-        all_edges: &FxHashMap<Edge<T>, usize>,
+        all_edges: &SortedMap<Edge<T>, usize>,
         vb: &VertexBuild2d,
         poly_to_face_ptr: &[usize],
         state: &mut FaceBuildState2d<T>,
@@ -302,7 +305,7 @@ impl<T: Idx> DualMesh2d<T> {
     }
 
     fn collect_edges_and_normals(
-        all_edges: &FxHashMap<Edge<T>, usize>,
+        all_edges: &SortedMap<Edge<T>, usize>,
         edge_normals: &[Vert2d],
     ) -> (Vec<Edge<T>>, Vec<Vert2d>) {
         let mut edges = vec![Edge::default(); all_edges.len()];

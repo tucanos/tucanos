@@ -236,8 +236,8 @@ mod tests {
     use crate::{
         Tag, Vert3d, assert_delta,
         mesh::{
-            AdativeBoundsQuadraticTetrahedron, BoundaryMesh3d, GSimplex, GradientMethod, Mesh,
-            Mesh3d, QuadraticBoundaryMesh3d, QuadraticMesh3d, Simplex, SubMesh, bandwidth,
+            AdativeBoundsQuadraticTetrahedron, BoundaryMesh3d, Edge, GSimplex, GradientMethod,
+            Mesh, Mesh3d, QuadraticBoundaryMesh3d, QuadraticMesh3d, Simplex, SubMesh, bandwidth,
             box_mesh, get_face_to_elem,
             mesh_3d::ball_mesh,
             partition::{HilbertPartitioner, RCMPartitioner},
@@ -282,6 +282,31 @@ mod tests {
             assert_eq!(ids.len(), expected.len());
             assert!(ids.iter().zip(expected.iter()).all(|(a, b)| a == b));
             assert_eq!(i_face, faces.get(face).unwrap().0);
+        }
+    }
+
+    #[test]
+    fn test_edges_matches_reference() {
+        let mesh = box_mesh::<Mesh3d>(1.0, 6, 1.0, 5, 1.0, 4).random_shuffle();
+        let mut reference = FxHashSet::default();
+        for e in mesh.elems() {
+            for edg in e.edges() {
+                reference.insert(Edge::from_iter(edg.sorted()));
+            }
+        }
+
+        let edges = mesh.edges();
+        assert_eq!(edges.len(), reference.len());
+
+        let mut prev = None;
+        for (i, (edge, &value)) in edges.iter().enumerate() {
+            assert_eq!(i, value);
+            assert!(reference.contains(edge));
+            if let Some(prev) = prev {
+                assert!(prev < *edge, "edge keys are not sorted");
+            }
+            prev = Some(*edge);
+            assert_eq!(edges.get(edge), Some(&value));
         }
     }
 
