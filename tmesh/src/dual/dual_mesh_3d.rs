@@ -39,7 +39,7 @@ use crate::{
     dual::poly_mesh::PolyFaceType,
     mesh::{
         Edge, FaceConnectivity, GEdge, GSimplex, GTetrahedron, GTriangle, Idx, Mesh, Simplex,
-        Tetrahedron, Triangle, sort_elem_min_ids,
+        SortedMap, Tetrahedron, Triangle, sort_elem_min_ids,
     },
 };
 use rayon::prelude::{IndexedParallelIterator, IntoParallelRefIterator, ParallelIterator};
@@ -136,7 +136,7 @@ impl<T: Idx> DualMesh3d<T> {
 
     fn init_vertices(
         msh: &impl Mesh<3, C = Tetrahedron<T>>,
-        all_edges: &FxHashMap<Edge<T>, usize>,
+        all_edges: &SortedMap<Edge<T>, usize>,
         all_faces: &FaceConnectivity<Triangle<T>>,
         t: DualType,
     ) -> VertexBuild3d {
@@ -254,7 +254,7 @@ impl<T: Idx> DualMesh3d<T> {
 
     fn build_internal_faces(
         msh: &impl Mesh<3, C = Tetrahedron<T>>,
-        all_edges: &FxHashMap<Edge<T>, usize>,
+        all_edges: &SortedMap<Edge<T>, usize>,
         all_faces: &FaceConnectivity<Triangle<T>>,
         vb: &VertexBuild3d,
         poly_to_face_ptr: &[usize],
@@ -317,7 +317,7 @@ impl<T: Idx> DualMesh3d<T> {
 
     fn build_boundary_faces(
         msh: &impl Mesh<3, C = Tetrahedron<T>>,
-        all_edges: &FxHashMap<Edge<T>, usize>,
+        all_edges: &SortedMap<Edge<T>, usize>,
         all_faces: &FaceConnectivity<Triangle<T>>,
         vb: &VertexBuild3d,
         poly_to_face_ptr: &[usize],
@@ -456,7 +456,7 @@ impl<T: Idx> DualMesh3d<T> {
     }
 
     fn collect_edges_and_normals(
-        all_edges: &FxHashMap<Edge<T>, usize>,
+        all_edges: &SortedMap<Edge<T>, usize>,
         edge_normals: &[Vert3d],
     ) -> (Vec<Edge<T>>, Vec<Vert3d>) {
         let mut edges = vec![Edge::default(); all_edges.len()];

@@ -10,6 +10,7 @@ mod mesh_2d;
 mod mesh_3d;
 
 mod iso;
+mod sorted_map;
 mod split;
 
 mod hilbert;
@@ -72,6 +73,7 @@ pub use mesh_3d::{
     Mesh3d, QuadraticMesh3d, ball_mesh, box_mesh, nonuniform_box_mesh, quadratic_ball_mesh,
 };
 use partition::Partitioner;
+pub use sorted_map::SortedMap;
 use split::{split_edgs, split_tets, split_tris};
 pub use vector::Vector;
 
@@ -252,6 +254,65 @@ impl<'a, S: Simplex> IntoIterator for &'a FaceConnectivity<S> {
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
+}
+
+/// Build the edge connectivity of `mesh`.
+///
+/// Edges are grouped by their smallest vertex with a counting sort and each
+/// bucket is deduplicated after sorting. The edge index is the position in the
+/// sorted keys array.
+fn edges_from_mesh<const D: usize, M: Mesh<D>>(
+    mesh: &M,
+) -> SortedMap<Edge<<M::C as Simplex>::T>, usize> {
+    let n_verts = mesh.n_verts();
+    let n_elems = mesh.n_elems();
+    let n = n_elems * <M::C as Simplex>::N_EDGES;
+    if n == 0 {
+        return SortedMap::default();
+    }
+
+    let mut offsets = vec![0usize; n_verts + 1];
+    for i_elem in 0..n_elems {
+        for e in mesh.elem(i_elem).edges() {
+            let e = Edge::<<M::C as Simplex>::T>::from_iter(e.sorted());
+            offsets[e.get(0) + 1] += 1;
+        }
+    }
+    for v in 0..n_verts {
+        offsets[v + 1] += offsets[v];
+    }
+
+    let mut bucketed = vec![Edge::<<M::C as Simplex>::T>::default(); n];
+    let mut cursors = offsets[..n_verts].to_vec();
+    for i_elem in 0..n_elems {
+        for e in mesh.elem(i_elem).edges() {
+            let e = Edge::<<M::C as Simplex>::T>::from_iter(e.sorted());
+            let v = e.get(0);
+            bucketed[cursors[v]] = e;
+            cursors[v] += 1;
+        }
+    }
+
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    for v in 0..n_verts {
+        let bucket = &mut bucketed[offsets[v]..offsets[v + 1]];
+        bucket.sort_unstable();
+        let mut n_unique = 0;
+        for j in 0..bucket.len() {
+            let e = bucket[j];
+            if n_unique == 0 || e != bucket[n_unique - 1] {
+                bucket[n_unique] = e;
+                n_unique += 1;
+            }
+        }
+        for &e in &bucket[..n_unique] {
+            keys.push(e);
+            values.push(keys.len() - 1);
+        }
+    }
+
+    SortedMap::from_sorted(keys, values)
 }
 
 /// Split `data` into contiguous slices ending at each value of `bounds`.
@@ -636,20 +697,11 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     }
 
     /// Compute the mesh edges
-    /// a map from sorted edge `[i0, i1]` (`i0 < i1`) to the edge index is returned
-    fn edges(&self) -> FxHashMap<Edge<<Self::C as Simplex>::T>, usize> {
-        let mut res = FxHashMap::with_hasher(FxBuildHasher);
-
-        for e in self.elems() {
-            for edg in e.edges() {
-                let edg = Edge::<<Self::C as Simplex>::T>::from_iter(edg.sorted());
-                if !res.contains_key(&edg) {
-                    res.insert(edg, res.len());
-                }
-            }
-        }
-
-        res
+    ///
+    /// The sorted edges are returned with their dense edge index, i.e. the
+    /// position of the edge in the sorted keys array.
+    fn edges(&self) -> SortedMap<Edge<<Self::C as Simplex>::T>, usize> {
+        edges_from_mesh(self)
     }
 
     /// Compute the vertex-to-element connectivity
@@ -1876,19 +1928,36 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
 
         let mut edges = self.edges();
 
+        // Assign the new vertex ids in the order in which the edges are first
+        // encountered. This keeps the numbering produced by `split` stable,
+        // even though the edge keys themselves are stored sorted.
+        let mut edge_ids = vec![usize::MAX; edges.len()];
+        let mut n_edges = 0;
+        for i_elem in 0..self.n_elems() {
+            for e in self.elem(i_elem).edges() {
+                let e = Edge::<<Self::C as Simplex>::T>::from_iter(e.sorted());
+                let i = *edges.get(&e).unwrap();
+                if edge_ids[i] == usize::MAX {
+                    edge_ids[i] = n_edges;
+                    n_edges += 1;
+                }
+            }
+        }
+        assert_eq!(n_edges, edges.len());
+
         // Vertices
         res.add_verts(self.verts());
         let mut verts = vec![Vertex::<D>::zeros(); edges.len()];
-        for (edg, &i) in &edges {
+        for (i, (edg, _)) in edges.iter().enumerate() {
             let p0 = self.vert(edg.get(0));
             let p1 = self.vert(edg.get(1));
-            verts[i] = 0.5 * (p0 + p1);
+            verts[edge_ids[i]] = 0.5 * (p0 + p1);
         }
         res.add_verts(verts.iter().copied());
 
-        // add offset to verts
-        for v in edges.values_mut() {
-            *v += self.n_verts();
+        // Use the stable ids and add the vertex offset
+        for (v, &id) in edges.values_mut().zip(&edge_ids) {
+            *v = id + self.n_verts();
         }
 
         // Cells
