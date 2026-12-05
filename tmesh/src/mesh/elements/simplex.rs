@@ -1,9 +1,8 @@
 //! Simplex elements
 use crate::Vertex;
-use crate::mesh::elements::{Idx, twovec};
+use crate::mesh::elements::Idx;
 use crate::mesh::{Edge, GEdge};
 use nalgebra::{DMatrix, DVector};
-use rustc_hash::FxHashMap;
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::ops::{Index, IndexMut};
@@ -21,6 +20,8 @@ pub trait Simplex:
     + Hash
     + Eq
     + PartialEq
+    + Ord
+    + PartialOrd
     + 'static
 {
     type T: Idx;
@@ -320,25 +321,4 @@ pub trait GSimplex<const D: usize>:
 
     /// Get the bounding box
     fn bounding_box(&self) -> (Vertex<D>, Vertex<D>);
-}
-
-/// Compute a `FxHashMap` that maps face-to-vertex connectivity (sorted) to a vector of element indices
-#[must_use]
-pub fn get_face_to_elem<C: Simplex>(
-    elems: impl IntoIterator<Item = C, IntoIter: ExactSizeIterator>,
-) -> FxHashMap<C::FACE, twovec::Vec<usize>> {
-    let mut map: FxHashMap<C::FACE, twovec::Vec<usize>> = FxHashMap::default();
-    for (i_elem, elem) in elems.into_iter().enumerate() {
-        for i_face in 0..C::N_FACES {
-            let f = elem.face(i_face).sorted();
-            let n = map.get_mut(&f);
-            if let Some(n) = n {
-                n.push(i_elem);
-            } else {
-                map.insert(f, twovec::Vec::with_single(i_elem));
-            }
-        }
-    }
-
-    map
 }

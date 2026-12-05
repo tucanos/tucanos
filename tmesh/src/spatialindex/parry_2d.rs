@@ -311,7 +311,7 @@ mod tests {
         let coords = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let elems = [[0, 1], [1, 2], [2, 3], [3, 0]];
         let etags = [1, 2, 3, 4];
-        let faces: [crate::mesh::Node<usize>; 0] = [];
+        let faces: [crate::mesh::Node<u32>; 0] = [];
         let ftags: [crate::Tag; 0] = [];
 
         let mesh = BoundaryMesh2d::from_slices(&coords, &elems, &etags, &faces, &ftags);

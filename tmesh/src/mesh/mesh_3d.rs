@@ -228,25 +228,45 @@ pub fn quadratic_ball_mesh<M: Mesh<3, C = QuadraticTetrahedron<impl Idx>>>(r: f6
 }
 
 /// Tetrahedron mesh in 3d
-pub type Mesh3d = GenericMesh<3, Tetrahedron<usize>>;
-pub type QuadraticMesh3d = GenericMesh<3, QuadraticTetrahedron<usize>>;
+pub type Mesh3d = GenericMesh<3, Tetrahedron<u32>>;
+pub type QuadraticMesh3d = GenericMesh<3, QuadraticTetrahedron<u32>>;
 
 #[cfg(test)]
 mod tests {
     use crate::{
         Tag, Vert3d, assert_delta,
         mesh::{
-            AdativeBoundsQuadraticTetrahedron, BoundaryMesh3d, GSimplex, GradientMethod, Mesh,
-            Mesh3d, QuadraticBoundaryMesh3d, QuadraticMesh3d, Simplex, SubMesh, bandwidth,
-            box_mesh,
+            AdativeBoundsQuadraticTetrahedron, BoundaryMesh3d, Edge, FaceConnectivity, GSimplex,
+            GradientMethod, Mesh, Mesh3d, QuadraticBoundaryMesh3d, QuadraticMesh3d, Simplex,
+            SubMesh, bandwidth, box_mesh,
             mesh_3d::ball_mesh,
             partition::{HilbertPartitioner, RCMPartitioner},
-            quadratic_ball_mesh,
+            quadratic_ball_mesh, twovec,
         },
     };
     use rayon::iter::ParallelIterator;
-    use rustc_hash::FxHashSet;
+    use rustc_hash::{FxHashMap, FxHashSet};
     use std::f64::consts::PI;
+
+    /// Reference implementation used to validate `FaceConnectivity`.
+    fn legacy_face_to_elems<C: Simplex>(
+        elems: impl IntoIterator<Item = C, IntoIter: ExactSizeIterator>,
+    ) -> FxHashMap<C::FACE, twovec::Vec<usize>> {
+        let mut map: FxHashMap<C::FACE, twovec::Vec<usize>> = FxHashMap::default();
+        for (i_elem, elem) in elems.into_iter().enumerate() {
+            for i_face in 0..C::N_FACES {
+                let f = elem.face(i_face).sorted();
+                let n = map.get_mut(&f);
+                if let Some(n) = n {
+                    n.push(i_elem);
+                } else {
+                    map.insert(f, twovec::Vec::with_single(i_elem));
+                }
+            }
+        }
+
+        map
+    }
 
     #[test]
     fn test_box() {
@@ -257,6 +277,58 @@ mod tests {
 
         let vol = msh.gelems().map(|ge| ge.vol()).sum::<f64>();
         assert_delta!(vol, 1.0, 1e-12);
+    }
+
+    #[test]
+    fn test_all_faces_matches_reference() {
+        let mesh = box_mesh::<Mesh3d>(1.0, 6, 1.0, 5, 1.0, 4).random_shuffle();
+        let reference = legacy_face_to_elems(mesh.elems());
+
+        for faces in [mesh.all_faces(), FaceConnectivity::from_elems(mesh.elems())] {
+            assert_eq!(faces.len(), reference.len());
+
+            // Face indices are the position in the sorted keys.
+            let mut prev = None;
+            for (face, (i_face, ids)) in &faces {
+                if let Some(prev) = prev {
+                    assert!(prev < *face, "face keys are not sorted");
+                }
+                prev = Some(*face);
+
+                // Element ids are ascending within each face.
+                assert!(ids.windows(2).all(|w| w[0] < w[1]));
+
+                let expected = reference.get(face).unwrap();
+                assert_eq!(ids.len(), expected.len());
+                assert!(ids.iter().zip(expected.iter()).all(|(a, b)| a == b));
+                assert_eq!(i_face, faces.get(face).unwrap().0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_edges_matches_reference() {
+        let mesh = box_mesh::<Mesh3d>(1.0, 6, 1.0, 5, 1.0, 4).random_shuffle();
+        let mut reference = FxHashSet::default();
+        for e in mesh.elems() {
+            for edg in e.edges() {
+                reference.insert(Edge::from_iter(edg.sorted()));
+            }
+        }
+
+        let edges = mesh.edges();
+        assert_eq!(edges.len(), reference.len());
+
+        let mut prev = None;
+        for (i, (edge, value)) in edges.iter().enumerate() {
+            assert_eq!(i, value);
+            assert!(reference.contains(edge));
+            if let Some(prev) = prev {
+                assert!(prev < *edge, "edge keys are not sorted");
+            }
+            prev = Some(*edge);
+            assert_eq!(edges.get(edge), Some(value));
+        }
     }
 
     #[test]
@@ -808,7 +880,10 @@ mod tests {
         for (i, &v) in f.iter().enumerate() {
             f_res[i] = if v == 0.0 { 1e-12 } else { v };
         }
-        let split_verts = split_edgs.values().copied().collect::<FxHashSet<usize>>();
+        let split_verts = split_edgs
+            .values()
+            .map(|&v| v as usize)
+            .collect::<FxHashSet<usize>>();
         for (elem, tag) in res.elems().zip(res.etags()) {
             let (mut n_pos, mut n_neg) = (0, 0);
             for i in elem {

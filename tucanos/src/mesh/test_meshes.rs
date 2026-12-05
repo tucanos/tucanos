@@ -35,7 +35,7 @@ pub fn test_mesh_2d_nobdy() -> Mesh2d {
     let coords = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let elems = [[0, 1, 2], [0, 2, 3]];
     let etags = [1, 2];
-    let faces: [[usize; 2]; 0] = [];
+    let faces: [[u32; 2]; 0] = [];
     let ftags: [crate::Tag; 0] = [];
 
     GenericMesh::from_slices(&coords, &elems, &etags, &faces, &ftags)
@@ -134,9 +134,9 @@ pub fn test_mesh_3d_single_tet() -> Mesh3d {
         [0.0, 1.0, 0.0],
         [0.0, 0.0, 1.0],
     ];
-    let elems = [[0usize, 1, 2, 3]];
+    let elems = [[0u32, 1, 2, 3]];
     let etags = [1];
-    let faces = [[0usize, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+    let faces = [[0u32, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
     let ftags = [1, 2, 3, 4];
 
     GenericMesh::from_slices(&coords, &elems, &etags, &faces, &ftags)
@@ -381,7 +381,7 @@ pub fn concentric_circles_mesh(nr: usize) -> Mesh2d {
         verts.push([0.0, -r]);
     }
 
-    let idx = |i, j| 4 * i + j;
+    let idx = |i: usize, j: usize| (4 * i + j) as u32;
     let mut elems = Vec::new();
     let mut etags = Vec::new();
     for i in 0..nr - 1 {
@@ -538,21 +538,22 @@ impl Geometry<3> for CylinderGeometry {
                 }
                 _ => panic!("Unknown tag {tag:?}"),
             },
-            1 => match tag.1 {
-                2 => {
+            // Edge tags are assigned in `all_faces` iteration order, which is an
+            // implementation detail, so pick the cap based on the position
+            // instead of the tag number.
+            1 => {
+                if z < 0.5 {
                     pt[2] = 0.0;
                     pt[0] *= self.0 / r_xy;
                     pt[1] *= self.0 / r_xy;
                     libm::hypot(r_xy - self.0, z)
-                }
-                1 => {
+                } else {
                     pt[2] = 1.0;
                     pt[0] *= self.0 / r_xy;
                     pt[1] *= self.0 / r_xy;
                     libm::hypot(r_xy - self.0, z - 1.0)
                 }
-                _ => panic!("Unknown tag {tag:?}"),
-            },
+            }
             _ => panic!("Unknown tag {tag:?}"),
         }
     }

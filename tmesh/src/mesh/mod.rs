@@ -10,6 +10,7 @@ mod mesh_2d;
 mod mesh_3d;
 
 mod iso;
+mod sorted_map;
 mod split;
 
 mod hilbert;
@@ -27,7 +28,7 @@ use log::{debug, warn};
 use minimeshb::{reader::MeshbReader, writer::MeshbWriter};
 use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
 use rayon::{
-    prelude::{IndexedParallelIterator, ParallelIterator},
+    prelude::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator},
     slice::ParallelSliceMut,
 };
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
@@ -57,7 +58,7 @@ pub use elements::{
         AdativeBoundsQuadraticTetrahedron, QuadraticGTetrahedron, QuadraticTetrahedron,
     },
     quadratic_triangle::{AdativeBoundsQuadraticTriangle, QuadraticGTriangle, QuadraticTriangle},
-    simplex::{GSimplex, Simplex, get_face_to_elem},
+    simplex::{GSimplex, Simplex},
     tetrahedron::{GTetrahedron, Tetrahedron},
     to_simplices::{hex2tets, pri2tets, pyr2tets, qua2tris},
     triangle::{GTriangle, Triangle},
@@ -72,6 +73,7 @@ pub use mesh_3d::{
     Mesh3d, QuadraticMesh3d, ball_mesh, box_mesh, nonuniform_box_mesh, quadratic_ball_mesh,
 };
 use partition::Partitioner;
+pub use sorted_map::{DenseSortedMap, SortedMap};
 use split::{split_edgs, split_tets, split_tris};
 pub use vector::Vector;
 
@@ -156,7 +158,429 @@ fn meshb_elems<E: Simplex, const N: usize>(
 }
 
 pub type FixedTags = (FxHashMap<Tag, Tag>, FxHashMap<Tag, twovec::Vec<Tag>>);
-pub type FaceConnectivity<S> = FxHashMap<S, (usize, twovec::Vec<usize>)>;
+
+/// Dense per-face tags, where `None` marks a face that is not stored in the mesh.
+type FaceTags = Vec<Option<Tag>>;
+
+/// Face connectivity: sorted face keys and the elements touching each face.
+///
+/// The face index is the position in the sorted `keys` array. The incident
+/// elements are stored contiguously in a [`CSRGraph`], so iterating over the
+/// faces and their elements touches memory sequentially.
+#[derive(Debug, Clone)]
+pub struct FaceConnectivity<S: Simplex> {
+    keys: Vec<S>,
+    elems: CSRGraph,
+}
+
+impl<S: Simplex> Default for FaceConnectivity<S> {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            elems: CSRGraph::from_sorted(vec![0], Vec::new(), 0),
+        }
+    }
+}
+
+impl<S: Simplex> FaceConnectivity<S> {
+    /// Number of faces
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Check if the connectivity is empty
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Get the face index and the elements containing `key`
+    #[must_use]
+    pub fn get(&self, key: &S) -> Option<(usize, &[usize])> {
+        self.keys
+            .binary_search(key)
+            .ok()
+            .map(|i| (i, self.elems.row(i)))
+    }
+
+    /// Check if the connectivity contains `key`
+    #[must_use]
+    pub fn contains_key(&self, key: &S) -> bool {
+        self.keys.binary_search(key).is_ok()
+    }
+
+    /// Build a connectivity from the faces of `elems`.
+    ///
+    /// The face of the `i`-th simplex is associated with index `i`. Keys are
+    /// sorted and the indices of the simplices touching a key are ascending.
+    #[must_use]
+    pub fn from_elems<C: Simplex<FACE = S>>(
+        elems: impl IntoIterator<Item = C, IntoIter: ExactSizeIterator>,
+    ) -> Self {
+        let elems = elems.into_iter();
+        let n_elems = elems.len();
+        let mut entries = Vec::with_capacity(n_elems * C::N_FACES);
+        for (i, elem) in elems.enumerate() {
+            for face in elem.faces() {
+                entries.push((face.sorted(), i));
+            }
+        }
+        entries.sort_unstable();
+
+        let mut keys = Vec::new();
+        let mut ptr = Vec::new();
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut prev = None;
+        for (face, i_elem) in entries {
+            if prev != Some(face) {
+                keys.push(face);
+                ptr.push(ids.len());
+                prev = Some(face);
+            }
+            ids.push(i_elem);
+        }
+        ptr.push(ids.len());
+
+        Self {
+            keys,
+            elems: CSRGraph::from_sorted(ptr, ids, n_elems),
+        }
+    }
+
+    /// Iterator over `(face, (face_index, elements))`
+    #[must_use]
+    pub fn iter(&self) -> FaceConnectivityIter<'_, S> {
+        FaceConnectivityIter {
+            keys: self.keys.iter(),
+            elems: &self.elems,
+            i: 0,
+        }
+    }
+
+    /// Parallel iterator over `(face, (face_index, elements))`
+    #[must_use]
+    pub fn par_iter(&self) -> impl IndexedParallelIterator<Item = (&S, (usize, &[usize]))> + '_ {
+        (0..self.len())
+            .into_par_iter()
+            .map(move |i| (&self.keys[i], (i, self.elems.row(i))))
+    }
+
+    /// Iterator over `(face_index, elements)`
+    pub fn values(&self) -> impl ExactSizeIterator<Item = (usize, &[usize])> + '_ {
+        (0..self.len()).map(move |i| (i, self.elems.row(i)))
+    }
+}
+
+/// Iterator over the entries of a [`FaceConnectivity`]
+pub struct FaceConnectivityIter<'a, S: Simplex> {
+    keys: std::slice::Iter<'a, S>,
+    elems: &'a CSRGraph,
+    i: usize,
+}
+
+impl<'a, S: Simplex> Iterator for FaceConnectivityIter<'a, S> {
+    type Item = (&'a S, (usize, &'a [usize]));
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let key = self.keys.next()?;
+        let i = self.i;
+        self.i += 1;
+        Some((key, (i, self.elems.row(i))))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.keys.size_hint()
+    }
+}
+
+impl<S: Simplex> ExactSizeIterator for FaceConnectivityIter<'_, S> {}
+
+impl<'a, S: Simplex> IntoIterator for &'a FaceConnectivity<S> {
+    type Item = (&'a S, (usize, &'a [usize]));
+    type IntoIter = FaceConnectivityIter<'a, S>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Build the edge connectivity of `mesh`.
+///
+/// Edges are grouped by their smallest vertex with a counting sort and each
+/// bucket is deduplicated after sorting. The edge index is the position in the
+/// sorted keys array.
+fn edges_from_mesh<const D: usize, M: Mesh<D>>(
+    mesh: &M,
+) -> DenseSortedMap<Edge<<M::C as Simplex>::T>> {
+    let n_verts = mesh.n_verts();
+    let n_elems = mesh.n_elems();
+    let n = n_elems * <M::C as Simplex>::N_EDGES;
+    if n == 0 {
+        return DenseSortedMap::default();
+    }
+
+    let mut offsets = vec![0usize; n_verts + 1];
+    for i_elem in 0..n_elems {
+        for e in mesh.elem(i_elem).edges() {
+            let e = Edge::<<M::C as Simplex>::T>::from_iter(e.sorted());
+            offsets[e.get(0) + 1] += 1;
+        }
+    }
+    for v in 0..n_verts {
+        offsets[v + 1] += offsets[v];
+    }
+
+    let mut bucketed = vec![Edge::<<M::C as Simplex>::T>::default(); n];
+    let mut cursors = offsets[..n_verts].to_vec();
+    for i_elem in 0..n_elems {
+        for e in mesh.elem(i_elem).edges() {
+            let e = Edge::<<M::C as Simplex>::T>::from_iter(e.sorted());
+            let v = e.get(0);
+            bucketed[cursors[v]] = e;
+            cursors[v] += 1;
+        }
+    }
+
+    let mut keys = Vec::new();
+    for v in 0..n_verts {
+        let bucket = &mut bucketed[offsets[v]..offsets[v + 1]];
+        bucket.sort_unstable();
+        let mut n_unique = 0;
+        for j in 0..bucket.len() {
+            let e = bucket[j];
+            if n_unique == 0 || e != bucket[n_unique - 1] {
+                bucket[n_unique] = e;
+                n_unique += 1;
+            }
+        }
+        keys.extend_from_slice(&bucket[..n_unique]);
+    }
+
+    DenseSortedMap::from_sorted(keys)
+}
+
+/// Split `data` into contiguous slices ending at each value of `bounds`.
+///
+/// `bounds` must be non-decreasing and its last value must be `data.len()`.
+#[must_use]
+fn split_at_bounds<'a, T>(data: &'a mut [T], bounds: &[usize]) -> Vec<&'a mut [T]> {
+    let mut slices = Vec::with_capacity(bounds.len());
+    let mut rest = data;
+    let mut prev = 0;
+    for &bound in bounds {
+        let (head, tail) = rest.split_at_mut(bound - prev);
+        slices.push(head);
+        rest = tail;
+        prev = bound;
+    }
+    debug_assert_eq!(rest.len(), 0);
+    slices
+}
+
+/// Sort every vertex bucket and return the number of distinct faces per vertex.
+fn sort_face_buckets<S: Simplex>(
+    bucketed: &mut [(S, usize)],
+    offsets: &[usize],
+    n_verts: usize,
+    vchunk: usize,
+) -> Vec<usize> {
+    let n_vchunks = n_verts.div_ceil(vchunk);
+    let mut n_unique = vec![0usize; n_verts];
+    let bounds = (1..=n_vchunks)
+        .map(|t| offsets[(t * vchunk).min(n_verts)])
+        .collect::<Vec<_>>();
+    let bucket_slices = split_at_bounds(bucketed, &bounds);
+
+    bucket_slices
+        .into_par_iter()
+        .zip(n_unique.par_chunks_mut(vchunk))
+        .enumerate()
+        .for_each(|(t, (slice, unique))| {
+            let v0 = t * vchunk;
+            let v1 = (v0 + vchunk).min(n_verts);
+            let mut rest = slice;
+            for v in v0..v1 {
+                let (bucket, tail) = rest.split_at_mut(offsets[v + 1] - offsets[v]);
+                bucket.sort_unstable();
+                let mut prev: Option<S> = None;
+                let mut count = 0;
+                for &(face, _) in bucket.iter() {
+                    if prev != Some(face) {
+                        count += 1;
+                        prev = Some(face);
+                    }
+                }
+                unique[v - v0] = count;
+                rest = tail;
+            }
+            debug_assert_eq!(rest.len(), 0);
+        });
+
+    n_unique
+}
+
+/// Write the sorted keys, element offsets and element ids.
+fn write_face_connectivity<S: Simplex>(
+    bucketed: &[(S, usize)],
+    offsets: &[usize],
+    face_offsets: &[usize],
+    n_verts: usize,
+    n_faces: usize,
+    vchunk: usize,
+) -> (Vec<S>, Vec<usize>, Vec<usize>) {
+    let n_vchunks = n_verts.div_ceil(vchunk);
+    let face_bounds = (1..=n_vchunks)
+        .map(|t| face_offsets[(t * vchunk).min(n_verts)])
+        .collect::<Vec<_>>();
+    let bounds = (1..=n_vchunks)
+        .map(|t| offsets[(t * vchunk).min(n_verts)])
+        .collect::<Vec<_>>();
+
+    let mut keys = vec![S::default(); n_faces];
+    let mut ptr = vec![0usize; n_faces + 1];
+    let mut elems = vec![0usize; bucketed.len()];
+
+    let key_slices = split_at_bounds(&mut keys, &face_bounds);
+    let ptr_slices = split_at_bounds(&mut ptr[..n_faces], &face_bounds);
+    let elem_slices = split_at_bounds(&mut elems, &bounds);
+
+    key_slices
+        .into_par_iter()
+        .zip(ptr_slices)
+        .zip(elem_slices)
+        .enumerate()
+        .for_each(|(t, ((key_slice, ptr_slice), elem_slice))| {
+            let v0 = t * vchunk;
+            let v1 = (v0 + vchunk).min(n_verts);
+            let elem_base = offsets[v0];
+            let mut local_fo = 0;
+            for v in v0..v1 {
+                let mut prev: Option<S> = None;
+                for i in offsets[v]..offsets[v + 1] {
+                    let (face, i_elem) = bucketed[i];
+                    if prev != Some(face) {
+                        key_slice[local_fo] = face;
+                        ptr_slice[local_fo] = i;
+                        local_fo += 1;
+                        prev = Some(face);
+                    }
+                    elem_slice[i - elem_base] = i_elem;
+                }
+            }
+            debug_assert_eq!(local_fo, key_slice.len());
+        });
+    ptr[n_faces] = bucketed.len();
+
+    (keys, ptr, elems)
+}
+
+/// Build the face connectivity of `mesh`.
+///
+/// Faces are grouped by their smallest vertex with a counting sort, and each
+/// group is then sorted on its own. Since a vertex only touches a few faces,
+/// this avoids a full `O(n log n)` sort of all the faces. The mesh traversal,
+/// bucket sort and output are parallelized over chunks of elements or vertices.
+fn faces_from_mesh<const D: usize, M: Mesh<D>>(
+    mesh: &M,
+) -> FaceConnectivity<<M::C as Simplex>::FACE> {
+    let n_verts = mesh.n_verts();
+    let n_elems = mesh.n_elems();
+    let n = n_elems * <M::C as Simplex>::N_FACES;
+    if n == 0 {
+        return FaceConnectivity::default();
+    }
+
+    let n_threads = rayon::current_num_threads().max(1);
+    let n_chunks = n_threads.min(n_elems).max(1);
+    let chunk_len = n_elems.div_ceil(n_chunks);
+
+    // Count the faces per smallest vertex in parallel, then sum the counts.
+    let chunk_counts = (0..n_chunks)
+        .into_par_iter()
+        .map(|c| {
+            let start = c * chunk_len;
+            let end = ((c + 1) * chunk_len).min(n_elems);
+            let mut counts = vec![0usize; n_verts];
+            for i_elem in start..end {
+                for f in mesh.elem(i_elem).faces() {
+                    counts[f.into_iter().min().unwrap()] += 1;
+                }
+            }
+            counts
+        })
+        .collect::<Vec<_>>();
+
+    let mut offsets = vec![0usize; n_verts + 1];
+    for v in 0..n_verts {
+        let count = chunk_counts.iter().map(|c| c[v]).sum::<usize>();
+        offsets[v + 1] = offsets[v] + count;
+    }
+
+    let mut bucketed = vec![(<M::C as Simplex>::FACE::default(), 0usize); n];
+
+    // Split every vertex bucket into disjoint per-chunk ranges in a single pass
+    // over `bucketed`. `split_at_mut` yields provably disjoint mutable slices,
+    // which are grouped so each chunk owns one slice per vertex. Each chunk can
+    // then scatter into its own slices without aliasing another chunk's data,
+    // and no raw pointers are needed.
+    let mut chunk_slices = (0..n_chunks)
+        .map(|_| Vec::with_capacity(n_verts))
+        .collect::<Vec<_>>();
+    {
+        let mut rest = &mut bucketed[..];
+        for v in 0..n_verts {
+            let (bucket, tail) = rest.split_at_mut(offsets[v + 1] - offsets[v]);
+            rest = tail;
+            let mut bucket_rest = bucket;
+            for (c, counts) in chunk_counts.iter().enumerate() {
+                let (head, bucket_tail) = bucket_rest.split_at_mut(counts[v]);
+                chunk_slices[c].push(head);
+                bucket_rest = bucket_tail;
+            }
+            debug_assert_eq!(bucket_rest.len(), 0);
+        }
+        debug_assert_eq!(rest.len(), 0);
+    }
+    drop(chunk_counts);
+
+    chunk_slices
+        .into_par_iter()
+        .enumerate()
+        .for_each(|(c, mut slices)| {
+            let start = c * chunk_len;
+            let end = ((c + 1) * chunk_len).min(n_elems);
+            let mut cursors = vec![0usize; n_verts];
+            for i_elem in start..end {
+                for f in mesh.elem(i_elem).faces() {
+                    let face = f.sorted();
+                    let v = face.get(0);
+                    slices[v][cursors[v]] = (face, i_elem);
+                    cursors[v] += 1;
+                }
+            }
+            for v in 0..n_verts {
+                debug_assert_eq!(cursors[v], slices[v].len());
+            }
+        });
+
+    let vchunk = n_verts.div_ceil(4 * n_threads).max(1);
+    let n_unique = sort_face_buckets(&mut bucketed, &offsets, n_verts, vchunk);
+
+    let mut face_offsets = vec![0usize; n_verts + 1];
+    for v in 0..n_verts {
+        face_offsets[v + 1] = face_offsets[v] + n_unique[v];
+    }
+    let n_faces = face_offsets[n_verts];
+
+    let (keys, ptr, elems) =
+        write_face_connectivity(&bucketed, &offsets, &face_offsets, n_verts, n_faces, vchunk);
+
+    FaceConnectivity {
+        keys,
+        elems: CSRGraph::from_sorted(ptr, elems, n_elems),
+    }
+}
 /// D-dimensional simplex mesh
 pub trait Mesh<const D: usize>: Send + Sync + Sized {
     type C: Simplex;
@@ -318,20 +742,11 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     }
 
     /// Compute the mesh edges
-    /// a map from sorted edge `[i0, i1]` (`i0 < i1`) to the edge index is returned
-    fn edges(&self) -> FxHashMap<Edge<<Self::C as Simplex>::T>, usize> {
-        let mut res = FxHashMap::with_hasher(FxBuildHasher);
-
-        for e in self.elems() {
-            for edg in e.edges() {
-                let edg = Edge::<<Self::C as Simplex>::T>::from_iter(edg.sorted());
-                if !res.contains_key(&edg) {
-                    res.insert(edg, res.len());
-                }
-            }
-        }
-
-        res
+    ///
+    /// The sorted edges are returned with their dense edge index, i.e. the
+    /// position of the edge in the sorted keys array.
+    fn edges(&self) -> DenseSortedMap<Edge<<Self::C as Simplex>::T>> {
+        edges_from_mesh(self)
     }
 
     /// Compute the vertex-to-element connectivity
@@ -356,28 +771,13 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
 
     /// Computes the connectivity graph of the mesh faces.
     ///
-    /// Returns a map where the keys are the sorted faces, and the values are a tuple:
+    /// Returns the sorted faces with a tuple:
     /// `(face_index, elements)`.
     ///
     /// * `face_index`: A unique, sequential index for the face.
     /// * `elements`: The indices of the elements containing the face.
     fn all_faces(&self) -> FaceConnectivity<<Self::C as Simplex>::FACE> {
-        let approx_n_faces = self.n_elems() + self.n_verts();
-        let mut res: FaceConnectivity<<Self::C as Simplex>::FACE> =
-            FxHashMap::with_capacity_and_hasher(approx_n_faces, FxBuildHasher);
-
-        for (i_elem, elem) in self.elems().enumerate() {
-            for f in elem.faces() {
-                let key = f.sorted();
-                if let Some((_, ids)) = res.get_mut(&key) {
-                    ids.push(i_elem);
-                } else {
-                    let new_id = res.len();
-                    res.insert(key, (new_id, twovec::Vec::with_single(i_elem)));
-                }
-            }
-        }
-        res
+        faces_from_mesh(self)
     }
 
     /// Compute element pairs corresponding to all the internal faces (for partitioning)
@@ -408,26 +808,26 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             debug!("{n} elements reoriented");
         }
         let all_faces = self.all_faces();
-        let btags = self.tag_boundary_faces(&all_faces);
-        let itags = self.tag_internal_faces(&all_faces);
+        let mut tagged_faces = self.tagged_face_tags(&all_faces);
+        let btags = self.tag_boundary_faces_with_tags(&all_faces, &mut tagged_faces);
+        let itags = self.tag_internal_faces_with_tags(&all_faces, &mut tagged_faces);
         self.fix_faces_orientation(&all_faces);
-        self.check(&all_faces)?;
+        self.check_with_tags(&all_faces, &tagged_faces)?;
         Ok((btags, itags))
     }
 
     /// Fix the orientation of elements (so that their volume is >0), return the number of
     /// elements fixed
     fn fix_elems_orientation(&mut self) -> usize {
-        let flg = self
-            .elems()
-            .map(|e| self.gelem(&e).vol() < 0.0)
-            .collect::<Vec<_>>();
-        let n = flg
-            .iter()
+        let to_invert = self
+            .par_elems()
             .enumerate()
-            .filter(|(_, f)| **f)
-            .map(|(i, _)| self.invert_elem(i))
-            .count();
+            .filter_map(|(i, e)| (self.gelem(&e).vol() < 0.0).then_some(i))
+            .collect::<Vec<_>>();
+        let n = to_invert.len();
+        for i in to_invert {
+            self.invert_elem(i);
+        }
         debug!("{n} elems reoriented");
         n
     }
@@ -474,31 +874,88 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         next
     }
 
+    /// Collect the distinct tags of `ids` in sorted order.
+    ///
+    /// Faces normally touch one or two elements, so the small vector avoids
+    /// allocating a hash set for every face.
+    fn sorted_unique_tags(ids: &[usize], etag: impl Fn(usize) -> Tag) -> twovec::Vec<Tag> {
+        let mut tags = twovec::Vec::new();
+        for &i in ids {
+            let tag = etag(i);
+            let mut pos = 0;
+            let mut found = false;
+            for (j, &other) in tags.iter().enumerate() {
+                if other == tag {
+                    found = true;
+                    break;
+                }
+                if other < tag {
+                    pos = j + 1;
+                }
+            }
+            if found {
+                continue;
+            }
+
+            let mut sorted = twovec::Vec::new();
+            for (j, &other) in tags.iter().enumerate() {
+                if j == pos {
+                    sorted.push(tag);
+                }
+                sorted.push(other);
+            }
+            if pos == tags.len() {
+                sorted.push(tag);
+            }
+            tags = sorted;
+        }
+        tags
+    }
+
+    /// Dense tag array indexed by the face index in `all_faces`.
+    ///
+    /// Faces that are not stored in the mesh are left to `None`.
+    fn tagged_face_tags(
+        &self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+    ) -> FaceTags {
+        let mut tags = vec![None; all_faces.len()];
+        for (f, t) in self.faces().zip(self.ftags()) {
+            if let Some((i, _)) = all_faces.get(&f.sorted()) {
+                tags[i] = Some(t);
+            }
+        }
+        tags
+    }
+
     /// Compute the faces that are connected to only one element and that are not already tagged
     fn tag_boundary_faces(
         &mut self,
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
     ) -> FxHashMap<Tag, Tag> {
-        let tagged_faces = self
-            .par_faces()
-            .zip(self.par_ftags())
-            .map(|(f, t)| (f.sorted(), t))
-            .collect::<FxHashMap<_, _>>();
+        let mut tagged_faces = self.tagged_face_tags(all_faces);
+        self.tag_boundary_faces_with_tags(all_faces, &mut tagged_faces)
+    }
 
-        let mut tags = self.ftags().collect();
+    fn tag_boundary_faces_with_tags(
+        &mut self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+        tagged_faces: &mut [Option<Tag>],
+    ) -> FxHashMap<Tag, Tag> {
+        let mut used_tags = self.ftags().collect();
 
         let mut n = 0;
         let mut res = FxHashMap::with_hasher(FxBuildHasher);
         let mut parent_tag = FxHashMap::with_hasher(FxBuildHasher);
         // add untagged boundary faces
-        for (f, (_, ids)) in all_faces {
+        for (f, (i_face, ids)) in all_faces {
             let i = if ids.len() == 1 {
                 ids[0]
             } else {
                 continue;
             };
 
-            if let Some(tag) = tagged_faces.get(f) {
+            if let Some(tag) = tagged_faces[i_face] {
                 let parent = parent_tag.entry(tag).or_insert_with(|| self.etag(i));
                 assert_eq!(
                     *parent,
@@ -522,13 +979,15 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             }
             assert!(ok);
             let etag = self.etag(i);
-            if let Some(&tmp) = res.get(&etag) {
-                self.add_faces(std::iter::once(f), std::iter::once(tmp));
+            let tag = if let Some(&tmp) = res.get(&etag) {
+                tmp
             } else {
-                let tag = Self::find_tag(&mut tags);
+                let tag = Self::find_tag(&mut used_tags);
                 res.insert(etag, tag);
-                self.add_faces(std::iter::once(f), std::iter::once(tag));
-            }
+                tag
+            };
+            self.add_faces(std::iter::once(f), std::iter::once(tag));
+            tagged_faces[i_face] = Some(tag);
         }
         debug!("tagged {n} boundary faces");
         res
@@ -539,107 +998,128 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         &mut self,
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
     ) -> FxHashMap<Tag, twovec::Vec<Tag>> {
-        let mut res: FxHashMap<Tag, twovec::Vec<Tag>> = FxHashMap::with_hasher(FxBuildHasher);
+        let mut tagged_faces = self.tagged_face_tags(all_faces);
+        self.tag_internal_faces_with_tags(all_faces, &mut tagged_faces)
+    }
 
-        let tagged_faces = self
-            .par_faces()
-            .zip(self.par_ftags())
-            .map(|(f, t)| (f.sorted(), t))
-            .collect::<FxHashMap<_, _>>();
+    fn tag_internal_faces_with_tags(
+        &mut self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+        tagged_faces: &mut [Option<Tag>],
+    ) -> FxHashMap<Tag, twovec::Vec<Tag>> {
+        let mut res: FxHashMap<Tag, twovec::Vec<Tag>> = FxHashMap::with_hasher(FxBuildHasher);
 
         let mut used_tags = self.ftags().collect();
 
-        // check that the tagged internal faces with the same tag separate the
-        // same element tags
-        let mut existing: FxHashMap<Tag, twovec::Vec<Tag>> = FxHashMap::with_hasher(FxBuildHasher);
-        for (f, (_, ids)) in all_faces {
-            if ids.len() > 1 {
-                let tags = ids.iter().map(|&i| self.etag(i)).collect::<FxHashSet<_>>();
-                if tags.len() > 1
-                    && let Some(tag) = tagged_faces.get(f)
-                {
-                    let mut tmp = tags.into_iter().collect::<Vec<_>>();
-                    tmp.sort_unstable();
-                    let mut tags = twovec::Vec::new();
-                    for t in tmp {
-                        tags.push(t);
-                    }
-                    if let Some(tmp) = existing.get(tag) {
-                        if tmp.len() != tags.len()
-                            || tmp.iter().zip(tags.iter()).any(|(&a, &b)| a != b)
-                        {
-                            warn!(
-                                "Internal faces tagged {tag} separate elements with tags {:?} and {:?}",
-                                tmp.iter().collect::<Vec<_>>(),
-                                tags.iter().collect::<Vec<_>>()
-                            );
-                        }
-                    } else {
-                        existing.insert(*tag, tags);
-                    }
+        self.warn_inconsistent_internal_face_tags(all_faces, tagged_faces);
+
+        // Find the untagged internal faces in parallel, then add them in face
+        // order so that the assigned tags stay deterministic.
+        let untagged = all_faces
+            .par_iter()
+            .filter_map(|(f, (i_face, ids))| {
+                if ids.len() <= 1 {
+                    return None;
                 }
-            }
-        }
-
-        // add untagged internal faces
-        let mut n = 0;
-        for (f, (_, ids)) in all_faces {
-            if ids.len() > 1 {
-                let tags = ids.iter().map(|&i| self.etag(i)).collect::<FxHashSet<_>>();
-                if (tags.len() > 1 || ids.len() > 2) && !tagged_faces.contains_key(f) {
-                    if ids.len() > 2 && ids.len() != tags.len() {
-                        unimplemented!("ids = {ids:?}, tags = {tags:?}");
-                    }
-                    n += 1;
-                    let mut tmp = tags.into_iter().collect::<Vec<_>>();
-                    let mut f = *f;
-                    if tmp.len() == 2 && ids.len() == 2 {
-                        // Ensure correct face orientation
-                        let i0 = ids[0];
-                        let i1 = ids[1];
-                        let i = if self.etag(i0) < self.etag(i1) {
-                            i0
-                        } else {
-                            i1
-                        };
-                        let e = self.elem(i);
-                        let mut ok = false;
-                        for f2 in e.faces() {
-                            if f2.sorted().is_same(&f) {
-                                f = f2;
-                                ok = true;
-                                break;
-                            }
-                        }
-                        assert!(ok);
-                    }
-                    tmp.sort_unstable();
-
-                    let mut tags = twovec::Vec::new();
-                    for t in tmp {
-                        tags.push(t);
-                    }
-                    let mut found = false;
-                    for (t, tmp) in &res {
-                        if tmp.len() == tags.len()
-                            && tmp.iter().zip(tags.iter()).all(|(&a, &b)| a == b)
-                        {
-                            self.add_faces(std::iter::once(f), std::iter::once(*t));
-                            found = true;
+                let tags = Self::sorted_unique_tags(ids, |i| self.etag(i));
+                if !(tags.len() > 1 || ids.len() > 2) || tagged_faces[i_face].is_some() {
+                    return None;
+                }
+                if ids.len() > 2 && ids.len() != tags.len() {
+                    unimplemented!("ids = {ids:?}, tags = {tags:?}");
+                }
+                let mut f = *f;
+                if tags.len() == 2 && ids.len() == 2 {
+                    // Ensure correct face orientation
+                    let i0 = ids[0];
+                    let i1 = ids[1];
+                    let i = if self.etag(i0) < self.etag(i1) {
+                        i0
+                    } else {
+                        i1
+                    };
+                    let e = self.elem(i);
+                    let mut ok = false;
+                    for f2 in e.faces() {
+                        if f2.sorted().is_same(&f) {
+                            f = f2;
+                            ok = true;
                             break;
                         }
                     }
-                    if !found {
-                        let tag = Self::find_tag(&mut used_tags);
-                        res.insert(tag, tags);
-                        self.add_faces(std::iter::once(f), std::iter::once(tag));
-                    }
+                    assert!(ok);
+                }
+                Some((i_face, f, tags))
+            })
+            .collect::<Vec<_>>();
+
+        let mut n = 0;
+        let mut new_faces = Vec::with_capacity(untagged.len());
+        let mut new_tags = Vec::with_capacity(untagged.len());
+        for (i_face, f, tags) in untagged {
+            n += 1;
+            let mut found = false;
+            for (t, tmp) in &res {
+                if tmp.len() == tags.len() && tmp.iter().zip(tags.iter()).all(|(&a, &b)| a == b) {
+                    new_faces.push(f);
+                    new_tags.push(*t);
+                    tagged_faces[i_face] = Some(*t);
+                    found = true;
+                    break;
                 }
             }
+            if !found {
+                let tag = Self::find_tag(&mut used_tags);
+                res.insert(tag, tags);
+                new_faces.push(f);
+                new_tags.push(tag);
+                tagged_faces[i_face] = Some(tag);
+            }
+        }
+        if !new_faces.is_empty() {
+            self.add_faces(new_faces.into_iter(), new_tags.into_iter());
         }
         debug!("tagged {n} internal faces");
 
         res
+    }
+
+    /// Warn when internal faces that already have the same tag separate
+    /// elements with different tag pairs.
+    fn warn_inconsistent_internal_face_tags(
+        &self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+        tagged_faces: &[Option<Tag>],
+    ) {
+        let tagged_internal = all_faces
+            .par_iter()
+            .filter_map(|(_, (i_face, ids))| {
+                if ids.len() > 1 {
+                    let tags = Self::sorted_unique_tags(ids, |i| self.etag(i));
+                    if tags.len() > 1
+                        && let Some(tag) = tagged_faces[i_face]
+                    {
+                        return Some((tag, tags));
+                    }
+                }
+                None
+            })
+            .collect::<Vec<_>>();
+
+        let mut existing: FxHashMap<Tag, twovec::Vec<Tag>> = FxHashMap::with_hasher(FxBuildHasher);
+        for (tag, tags) in tagged_internal {
+            if let Some(tmp) = existing.get(&tag) {
+                if tmp.len() != tags.len() || tmp.iter().zip(tags.iter()).any(|(&a, &b)| a != b) {
+                    warn!(
+                        "Internal faces tagged {tag} separate elements with tags {:?} and {:?}",
+                        tmp.iter().collect::<Vec<_>>(),
+                        tags.iter().collect::<Vec<_>>()
+                    );
+                }
+            } else {
+                existing.insert(tag, tags);
+            }
+        }
     }
 
     /// Check the mesh validity
@@ -648,15 +1128,20 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     ///   - element orientations
     ///   - boundary faces and faces connecting elements with different tags are present
     fn check(&self, all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>) -> Result<()> {
+        let tagged_faces = self.tagged_face_tags(all_faces);
+        self.check_with_tags(all_faces, &tagged_faces)
+    }
+
+    fn check_with_tags(
+        &self,
+        all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
+        tagged_faces: &[Option<Tag>],
+    ) -> Result<()> {
         self.check_sizes()?;
         self.check_all_vertices_used()?;
         self.check_elem_and_face_indices(all_faces)?;
         self.check_volumes()?;
-        let tagged_faces = self
-            .par_faces()
-            .map(|f| f.sorted())
-            .collect::<FxHashSet<_>>();
-        self.check_required_tagged_faces(all_faces, &tagged_faces)?;
+        self.check_required_tagged_faces(all_faces, tagged_faces)?;
         self.check_face_orientation_and_internal_tags(all_faces)?;
         self.check_volume_consistency(all_faces)?;
         Ok(())
@@ -675,13 +1160,31 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
 
     fn check_all_vertices_used(&self) -> Result<()> {
         // all vertices are used in at least one element
-        let mut flg = vec![false; self.n_verts()];
-        for e in self.elems() {
-            for i in e {
-                flg[i] = true;
-            }
-        }
-        let n = flg.iter().filter(|&&x| !x).count();
+        let n_verts = self.n_verts();
+        let n_words = n_verts.div_ceil(64);
+        let used = self
+            .par_elems()
+            .fold(
+                || vec![0u64; n_words],
+                |mut used, e| {
+                    for i in e {
+                        used[i / 64] |= 1u64 << (i % 64);
+                    }
+                    used
+                },
+            )
+            .reduce(
+                || vec![0u64; n_words],
+                |mut a, b| {
+                    for (x, y) in a.iter_mut().zip(b) {
+                        *x |= y;
+                    }
+                    a
+                },
+            );
+        let n = (0..n_verts)
+            .filter(|&i| (used[i / 64] & (1u64 << (i % 64))) == 0)
+            .count();
         if n != 0 {
             return Err(Error::from(&format!(
                 "{n} vertices are not used in any element"
@@ -695,7 +1198,7 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
     ) -> Result<()> {
         // indices & element volume
-        for e in self.elems() {
+        self.par_elems().try_for_each(|e| -> Result<()> {
             if !e.into_iter().all(|i| i < self.n_verts()) {
                 return Err(Error::from("Invalid index in elems"));
             }
@@ -703,95 +1206,102 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
             if ge.vol() < 0.0 {
                 return Err(Error::from("Elem has a <0 volume"));
             }
-        }
-        for f in self.faces() {
+            Ok(())
+        })?;
+        self.par_faces().try_for_each(|f| -> Result<()> {
             if !f.into_iter().all(|i| i < self.n_verts()) {
                 return Err(Error::from("Invalid index in faces"));
             }
             if !all_faces.contains_key(&f.sorted()) {
                 return Err(Error::from("Face belong to no element"));
             }
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 
     fn check_volumes(&self) -> Result<()> {
-        for e in self.elems() {
+        self.par_elems().try_for_each(|e| -> Result<()> {
             let ge = self.gelem(&e);
             if ge.vol() < 0.0 {
                 return Err(Error::from(&format!("Elem {e:?} has a <0 volume")));
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn check_required_tagged_faces(
         &self,
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
-        tagged_faces: &FxHashSet<<Self::C as Simplex>::FACE>,
+        tagged_faces: &[Option<Tag>],
     ) -> Result<()> {
         // tagged faces
-        for (f, (_, ids)) in all_faces {
-            if ids.len() > 1 {
-                let same_tags = ids
-                    .iter()
-                    .skip(1)
-                    .all(|&i| self.etag(i) == self.etag(ids[0]));
-                if (!same_tags || ids.len() > 2) && !tagged_faces.contains(f) {
-                    let tags = ids.iter().map(|&i| self.etag(i)).collect::<Vec<_>>();
-                    return Err(Error::from(&format!(
-                        "Internal boundary face {f:?} not tagged (elems = {ids:?}, tags = {tags:?})"
-                    )));
+        all_faces
+            .par_iter()
+            .enumerate()
+            .try_for_each(|(i_face, (f, (_, ids)))| -> Result<()> {
+                if ids.len() > 1 {
+                    let same_tags = ids
+                        .iter()
+                        .skip(1)
+                        .all(|&i| self.etag(i) == self.etag(ids[0]));
+                    if (!same_tags || ids.len() > 2) && tagged_faces[i_face].is_none() {
+                        let tags = ids.iter().map(|&i| self.etag(i)).collect::<Vec<_>>();
+                        return Err(Error::from(&format!(
+                            "Internal boundary face {f:?} not tagged (elems = {ids:?}, tags = {tags:?})"
+                        )));
+                    }
+                } else if tagged_faces[i_face].is_none() {
+                    return Err(Error::from(&format!("Boundary face {f:?} not tagged")));
                 }
-            } else if !tagged_faces.contains(f) {
-                return Err(Error::from(&format!("Boundary face {f:?} not tagged")));
-            }
-        }
-        Ok(())
+                Ok(())
+            })
     }
 
     fn check_face_orientation_and_internal_tags(
         &self,
         all_faces: &FaceConnectivity<<Self::C as Simplex>::FACE>,
     ) -> Result<()> {
-        for (f, t) in self.faces().zip(self.ftags()) {
-            let (_, ids) = all_faces.get(&f.sorted()).unwrap();
-            if ids.len() == 1 && self.elem(ids[0]).faces().all(|f2| !f.is_same(&f2)) {
-                let e = &self.elem(ids[0]);
-                let m = format!(
-                    "Invalid face orientation (topological): elem = {e:?}, \
-                                face = {f:?}, tag = {t}",
-                );
-                return Err(Error::from(&m));
-            }
-
-            // boundary face : check orientation (geometric) if possible
-            if ids.len() == 1 && Self::faces_are_oriented() && Self::C::order() == 1 {
-                let gf = self.gface(&f);
-                let fc = gf.center();
-                let ec = self.gelem(&self.elem(ids[0])).center();
-                let n = gf.normal(None);
-                if n.dot(&(fc - ec)) < 0.0 {
+        self.par_faces()
+            .zip(self.par_ftags())
+            .try_for_each(|(f, t)| -> Result<()> {
+                let (_, ids) = all_faces.get(&f.sorted()).unwrap();
+                if ids.len() == 1 && self.elem(ids[0]).faces().all(|f2| !f.is_same(&f2)) {
+                    let e = &self.elem(ids[0]);
                     let m = format!(
-                        "Invalid face orientation (geometric): center = {fc:?}, normal = {n:?}, \
-                                face = {f:?}, tag = {t}"
+                        "Invalid face orientation (topological): elem = {e:?}, \
+                                face = {f:?}, tag = {t}",
                     );
                     return Err(Error::from(&m));
                 }
-            }
-            // internal face : check that there are at least two tags
-            if ids.len() == 2
-                && ids
-                    .iter()
-                    .skip(1)
-                    .all(|&i| self.etag(i) == self.etag(ids[0]))
-            {
-                let fc = self.gface(&f).center();
-                let msg = format!("Tagged face inside the domain: center = {fc:?}");
-                return Err(Error::from(&msg));
-            }
-        }
-        Ok(())
+
+                // boundary face : check orientation (geometric) if possible
+                if ids.len() == 1 && Self::faces_are_oriented() && Self::C::order() == 1 {
+                    let gf = self.gface(&f);
+                    let fc = gf.center();
+                    let ec = self.gelem(&self.elem(ids[0])).center();
+                    let n = gf.normal(None);
+                    if n.dot(&(fc - ec)) < 0.0 {
+                        let m = format!(
+                            "Invalid face orientation (geometric): center = {fc:?}, normal = {n:?}, \
+                                face = {f:?}, tag = {t}"
+                        );
+                        return Err(Error::from(&m));
+                    }
+                }
+                // internal face : check that there are at least two tags
+                if ids.len() == 2
+                    && ids
+                        .iter()
+                        .skip(1)
+                        .all(|&i| self.etag(i) == self.etag(ids[0]))
+                {
+                    let fc = self.gface(&f).center();
+                    let msg = format!("Tagged face inside the domain: center = {fc:?}");
+                    return Err(Error::from(&msg));
+                }
+                Ok(())
+            })
     }
 
     fn check_volume_consistency(
@@ -1571,35 +2081,56 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
     fn split(&self) -> Self {
         let mut res = Self::empty();
 
-        let mut edges = self.edges();
+        let edges = self.edges();
+
+        // Assign the new vertex ids in the order in which the edges are first
+        // encountered. This keeps the numbering produced by `split` stable,
+        // even though the edge keys themselves are stored sorted.
+        let mut edge_ids = vec![usize::MAX; edges.len()];
+        let mut n_edges = 0;
+        for i_elem in 0..self.n_elems() {
+            for e in self.elem(i_elem).edges() {
+                let e = Edge::<<Self::C as Simplex>::T>::from_iter(e.sorted());
+                let i = edges.get(&e).unwrap();
+                if edge_ids[i] == usize::MAX {
+                    edge_ids[i] = n_edges;
+                    n_edges += 1;
+                }
+            }
+        }
+        assert_eq!(n_edges, edges.len());
 
         // Vertices
         res.add_verts(self.verts());
         let mut verts = vec![Vertex::<D>::zeros(); edges.len()];
-        for (edg, &i) in &edges {
+        for (edg, i) in edges.iter() {
             let p0 = self.vert(edg.get(0));
             let p1 = self.vert(edg.get(1));
-            verts[i] = 0.5 * (p0 + p1);
+            verts[edge_ids[i]] = 0.5 * (p0 + p1);
         }
         res.add_verts(verts.iter().copied());
 
-        // add offset to verts
-        for v in edges.values_mut() {
-            *v += self.n_verts();
-        }
+        // Use the stable ids and add the vertex offset
+        let new_vert_ids = edge_ids
+            .iter()
+            .map(|&id| id + self.n_verts())
+            .collect::<Vec<_>>();
 
         // Cells
         match <Self::C as Simplex>::N_VERTS {
             4 => {
-                let (elems, etags) = split_tets(self.elems().zip(self.etags()), &edges);
+                let (elems, etags) =
+                    split_tets(self.elems().zip(self.etags()), &edges, &new_vert_ids);
                 res.add_elems(elems.iter().copied(), etags.iter().copied());
             }
             3 => {
-                let (elems, etags) = split_tris(self.elems().zip(self.etags()), &edges);
+                let (elems, etags) =
+                    split_tris(self.elems().zip(self.etags()), &edges, &new_vert_ids);
                 res.add_elems(elems.iter().copied(), etags.iter().copied());
             }
             2 => {
-                let (elems, etags) = split_edgs(self.elems().zip(self.etags()), &edges);
+                let (elems, etags) =
+                    split_edgs(self.elems().zip(self.etags()), &edges, &new_vert_ids);
                 res.add_elems(elems.iter().copied(), etags.iter().copied());
             }
             _ => unreachable!(),
@@ -1608,11 +2139,13 @@ pub trait Mesh<const D: usize>: Send + Sync + Sized {
         // Faces
         match <Self::C as Simplex>::FACE::N_VERTS {
             3 => {
-                let (faces, ftags) = split_tris(self.faces().zip(self.ftags()), &edges);
+                let (faces, ftags) =
+                    split_tris(self.faces().zip(self.ftags()), &edges, &new_vert_ids);
                 res.add_faces(faces.iter().copied(), ftags.iter().copied());
             }
             2 => {
-                let (faces, ftags) = split_edgs(self.faces().zip(self.ftags()), &edges);
+                let (faces, ftags) =
+                    split_edgs(self.faces().zip(self.ftags()), &edges, &new_vert_ids);
                 res.add_faces(faces.iter().copied(), ftags.iter().copied());
             }
             1 => {

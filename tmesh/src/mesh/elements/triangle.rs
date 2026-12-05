@@ -7,7 +7,7 @@ use std::fmt::Debug;
 use std::ops::Index;
 
 /// Triangle
-#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug, Ord, PartialOrd)]
 pub struct Triangle<T: Idx>(pub(crate) [T; 3]);
 
 impl<T: Idx> Triangle<T> {

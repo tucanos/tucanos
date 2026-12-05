@@ -1,10 +1,18 @@
-use super::Edge;
-use crate::{Tag, mesh::Simplex};
-use rustc_hash::FxHashMap;
+use super::{DenseSortedMap, Edge};
+use crate::{
+    Tag,
+    mesh::{Idx, Simplex},
+};
+
+/// Dense edge index of the sorted edge `edg`.
+fn edge_index<T: Idx>(edges: &DenseSortedMap<Edge<T>>, edg: Edge<T>) -> usize {
+    edges.get(&edg).unwrap()
+}
 
 pub fn split_edgs<C: Simplex>(
     elems_and_tags: impl ExactSizeIterator<Item = (C, Tag)>,
-    edges: &FxHashMap<Edge<C::T>, usize>,
+    edges: &DenseSortedMap<Edge<C::T>>,
+    new_vert_ids: &[usize],
 ) -> (Vec<C>, Vec<Tag>) {
     assert_eq!(C::N_VERTS, 2);
     let new_n_elems = 2 * elems_and_tags.len();
@@ -13,12 +21,12 @@ pub fn split_edgs<C: Simplex>(
 
     for (e, tag) in elems_and_tags {
         let edg = Edge::new(e.get(0), e.get(1)).sorted();
-        let i = edges.get(&edg).unwrap();
+        let i = new_vert_ids[edge_index(edges, edg)];
 
-        elems.push(C::from_iter([e.get(0), *i]));
+        elems.push(C::from_iter([e.get(0), i]));
         etags.push(tag);
 
-        elems.push(C::from_iter([*i, e.get(1)]));
+        elems.push(C::from_iter([i, e.get(1)]));
         etags.push(tag);
     }
 
@@ -27,7 +35,8 @@ pub fn split_edgs<C: Simplex>(
 
 pub fn split_tris<C: Simplex>(
     elems_and_tags: impl ExactSizeIterator<Item = (C, Tag)>,
-    edges: &FxHashMap<Edge<C::T>, usize>,
+    edges: &DenseSortedMap<Edge<C::T>>,
+    new_vert_ids: &[usize],
 ) -> (Vec<C>, Vec<Tag>) {
     assert_eq!(C::N_VERTS, 3);
 
@@ -37,24 +46,24 @@ pub fn split_tris<C: Simplex>(
 
     for (e, tag) in elems_and_tags {
         let edg = Edge::new(e.get(0), e.get(1)).sorted();
-        let i2 = edges.get(&edg).unwrap();
+        let i2 = new_vert_ids[edge_index(edges, edg)];
 
         let edg = Edge::new(e.get(1), e.get(2)).sorted();
-        let i0 = edges.get(&edg).unwrap();
+        let i0 = new_vert_ids[edge_index(edges, edg)];
 
         let edg = Edge::new(e.get(2), e.get(0)).sorted();
-        let i1 = edges.get(&edg).unwrap();
+        let i1 = new_vert_ids[edge_index(edges, edg)];
 
-        elems.push(C::from_iter([e.get(0), *i2, *i1]));
+        elems.push(C::from_iter([e.get(0), i2, i1]));
         etags.push(tag);
 
-        elems.push(C::from_iter([*i2, e.get(1), *i0]));
+        elems.push(C::from_iter([i2, e.get(1), i0]));
         etags.push(tag);
 
-        elems.push(C::from_iter([*i2, *i0, *i1]));
+        elems.push(C::from_iter([i2, i0, i1]));
         etags.push(tag);
 
-        elems.push(C::from_iter([*i1, *i0, e.get(2)]));
+        elems.push(C::from_iter([i1, i0, e.get(2)]));
         etags.push(tag);
     }
 
@@ -63,7 +72,8 @@ pub fn split_tris<C: Simplex>(
 
 pub fn split_tets<C: Simplex>(
     elems_and_tags: impl ExactSizeIterator<Item = (C, Tag)>,
-    edges: &FxHashMap<Edge<C::T>, usize>,
+    edges: &DenseSortedMap<Edge<C::T>>,
+    new_vert_ids: &[usize],
 ) -> (Vec<C>, Vec<Tag>) {
     assert_eq!(C::N_VERTS, 4);
 
@@ -73,29 +83,29 @@ pub fn split_tets<C: Simplex>(
 
     for (e, tag) in elems_and_tags {
         let edg = Edge::new(e.get(0), e.get(1)).sorted();
-        let i4 = edges.get(&edg);
+        let i4 = new_vert_ids[edge_index(edges, edg)];
         let edg = Edge::new(e.get(1), e.get(2)).sorted();
-        let i5 = edges.get(&edg);
+        let i5 = new_vert_ids[edge_index(edges, edg)];
         let edg = Edge::new(e.get(2), e.get(0)).sorted();
-        let i6 = edges.get(&edg);
+        let i6 = new_vert_ids[edge_index(edges, edg)];
         let edg = Edge::new(e.get(0), e.get(3)).sorted();
-        let i7 = edges.get(&edg);
+        let i7 = new_vert_ids[edge_index(edges, edg)];
         let edg = Edge::new(e.get(1), e.get(3)).sorted();
-        let i8 = edges.get(&edg);
+        let i8 = new_vert_ids[edge_index(edges, edg)];
         let edg = Edge::new(e.get(2), e.get(3)).sorted();
-        let i9 = edges.get(&edg);
+        let i9 = new_vert_ids[edge_index(edges, edg)];
 
         let ids = [
             e.get(0),
             e.get(1),
             e.get(2),
             e.get(3),
-            *i4.unwrap(),
-            *i5.unwrap(),
-            *i6.unwrap(),
-            *i7.unwrap(),
-            *i8.unwrap(),
-            *i9.unwrap(),
+            i4,
+            i5,
+            i6,
+            i7,
+            i8,
+            i9,
         ];
 
         elems.push(C::from_iter([ids[0], ids[4], ids[6], ids[7]]));

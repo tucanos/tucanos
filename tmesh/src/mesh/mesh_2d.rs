@@ -116,9 +116,9 @@ pub fn quadratic_disk_mesh<M: Mesh<2, C = QuadraticTriangle<impl Idx>>>(n: usize
     msh
 }
 /// Triangle mesh in 2d
-pub type Mesh2d = GenericMesh<2, Triangle<usize>>;
+pub type Mesh2d = GenericMesh<2, Triangle<u32>>;
 /// Quadratic triangle mesh in 2d
-pub type QuadraticMesh2d = GenericMesh<2, QuadraticTriangle<usize>>;
+pub type QuadraticMesh2d = GenericMesh<2, QuadraticTriangle<u32>>;
 
 #[cfg(test)]
 mod tests {
