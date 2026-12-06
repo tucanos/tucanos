@@ -1,7 +1,7 @@
 use criterion::{Criterion, criterion_group, criterion_main};
 use tmesh::mesh::{GradientMethod, Mesh, Mesh3d, box_mesh};
 
-fn bench_mesh_64(c: &mut Criterion) {
+fn bench_mesh_32(c: &mut Criterion) {
     let n = 32_usize;
 
     let mesh: Mesh3d = box_mesh(1.0, n, 1.0, n, 1.0, n);
@@ -11,7 +11,7 @@ fn bench_mesh_64(c: &mut Criterion) {
         .collect::<Vec<_>>();
 
     {
-        let mut mesh_ops = c.benchmark_group("mesh_ops_64");
+        let mut mesh_ops = c.benchmark_group("mesh_ops_32");
         mesh_ops.bench_function("all_faces", |b| {
             b.iter(|| {
                 let _ = mesh.all_faces().len();
@@ -32,7 +32,7 @@ fn bench_mesh_64(c: &mut Criterion) {
     }
 
     {
-        let mut deriv_ops = c.benchmark_group("derivatives_64");
+        let mut deriv_ops = c.benchmark_group("derivatives_32");
         deriv_ops.bench_function("gradient_l2proj", |b| {
             b.iter(|| mesh.gradient(GradientMethod::L2Projection, &field));
         });
@@ -52,5 +52,5 @@ fn bench_mesh_64(c: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_mesh_64);
+criterion_group!(benches, bench_mesh_32);
 criterion_main!(benches);
