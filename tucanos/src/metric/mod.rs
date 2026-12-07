@@ -1,4 +1,5 @@
 mod aniso;
+mod fast_math;
 mod field;
 mod iso;
 mod reduction;
@@ -93,7 +94,7 @@ pub trait Metric<const D: usize>:
         let r = l0 / l1;
 
         if f64::abs(r - 1.0) > 0.01 {
-            l0 * (r - 1.0) / r / libm::log(r)
+            l0 * (r - 1.0) / r / fast_math::fast_ln(r)
         } else {
             // second order expansion of the logarithmic mean (l1 - l0) / ln(l1 / l0),
             // which is continuous with the expression above and symmetric in (l0, l1)
