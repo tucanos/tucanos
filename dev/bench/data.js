@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796641493517,
+  "lastUpdate": 1796641497085,
   "repoUrl": "https://github.com/tucanos/tucanos",
   "entries": {
     "tucanos mesh benchmark": [
@@ -287,6 +287,78 @@ window.BENCHMARK_DATA = {
             "name": "derivatives_32/hessian_ls_quadratic",
             "value": 90209926,
             "range": "± 727040",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "Alexander.Lanin@etas.com",
+            "name": "Alexander Lanin",
+            "username": "AlexanderLanin"
+          },
+          "committer": {
+            "email": "jeromerobert@gmx.com",
+            "name": "Jerome Robert",
+            "username": "jeromerobert"
+          },
+          "distinct": true,
+          "id": "5331611167efb822319425e9341a2f1525c87a91",
+          "message": "ci: pin eclipse-score/apt-install to v1\n\napt-install's main branch is about to become v2\n(eclipse-score/apt-install#14), which renames inputs and changes how the\ncache works. v1 points at the current main, so the workflows keep\nworking unchanged until they move to v2 deliberately.",
+          "timestamp": "2026-12-07T12:02:25+01:00",
+          "tree_id": "c4b627ff7762b836b38849ea55f5b638aea7be2c",
+          "url": "https://github.com/tucanos/tucanos/commit/5331611167efb822319425e9341a2f1525c87a91"
+        },
+        "date": 1796641496089,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "mesh_ops_32/all_faces",
+            "value": 14211433,
+            "range": "± 468314",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "mesh_ops_32/edges",
+            "value": 5713759,
+            "range": "± 105256",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "mesh_ops_32/fix",
+            "value": 38612677,
+            "range": "± 2803667",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/gradient_l2proj",
+            "value": 11834134,
+            "range": "± 961585",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/gradient_ls_linear",
+            "value": 20066950,
+            "range": "± 845214",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/gradient_ls_quadratic",
+            "value": 72859781,
+            "range": "± 1092392",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/hessian_l2proj",
+            "value": 25701201,
+            "range": "± 1669845",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/hessian_ls_quadratic",
+            "value": 58993769,
+            "range": "± 2251370",
             "unit": "ns/iter"
           }
         ]
