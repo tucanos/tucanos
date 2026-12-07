@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796632468932,
+  "lastUpdate": 1796641493517,
   "repoUrl": "https://github.com/tucanos/tucanos",
   "entries": {
     "tucanos mesh benchmark": [
@@ -215,6 +215,78 @@ window.BENCHMARK_DATA = {
             "name": "derivatives_32/hessian_ls_quadratic",
             "value": 73751336,
             "range": "± 895265",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "jeromerobert@gmx.com",
+            "name": "Jérôme Robert",
+            "username": "jeromerobert"
+          },
+          "committer": {
+            "email": "jeromerobert@gmx.com",
+            "name": "Jerome Robert",
+            "username": "jeromerobert"
+          },
+          "distinct": true,
+          "id": "d4f7b0dea5d92bffc46a1ccdac6db784db3b1c3e",
+          "message": "fix(ci): 403 error on PR from forks",
+          "timestamp": "2026-12-07T12:02:02+01:00",
+          "tree_id": "f48f1433fd8934b9d45e562528c3441b301823ac",
+          "url": "https://github.com/tucanos/tucanos/commit/d4f7b0dea5d92bffc46a1ccdac6db784db3b1c3e"
+        },
+        "date": 1796641492771,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "mesh_ops_32/all_faces",
+            "value": 23523750,
+            "range": "± 1984640",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "mesh_ops_32/edges",
+            "value": 11849906,
+            "range": "± 207632",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "mesh_ops_32/fix",
+            "value": 57903178,
+            "range": "± 914489",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/gradient_l2proj",
+            "value": 20571705,
+            "range": "± 388596",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/gradient_ls_linear",
+            "value": 34051466,
+            "range": "± 354645",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/gradient_ls_quadratic",
+            "value": 108796713,
+            "range": "± 1690734",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/hessian_l2proj",
+            "value": 40645063,
+            "range": "± 744520",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "derivatives_32/hessian_ls_quadratic",
+            "value": 90209926,
+            "range": "± 727040",
             "unit": "ns/iter"
           }
         ]
