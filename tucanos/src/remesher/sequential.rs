@@ -1101,7 +1101,7 @@ mod tests {
             MeshTopology,
             test_meshes::{
                 ConcentricCircles, ConcentricSpheres, GeomHalfCircle2d, SphereGeometry,
-                concentric_circles_mesh, concentric_spheres_mesh, cylinder, h_2d, h_3d,
+                concentric_circles_mesh, concentric_spheres_volume_mesh, cylinder, h_2d, h_3d,
                 test_mesh_2d, test_mesh_3d, test_mesh_3d_single_tet, test_mesh_3d_two_tets,
                 test_mesh_moon_2d,
             },
@@ -2192,7 +2192,7 @@ mod tests {
     fn test_split_boundary_3d() -> Result<()> {
         // use crate::init_log;
 
-        let msh = concentric_spheres_mesh(4);
+        let msh = concentric_spheres_volume_mesh(4, 0);
         msh.check(&msh.all_faces())?;
         // msh.write_vtk("debug.vtu")?;
 

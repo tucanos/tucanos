@@ -19,6 +19,7 @@ libm.workspace = true
 
 [dev-dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
+criterion = { version = "0.7", features = ["html_reports"] }
 
 [features]
 32bit-tags = ["tmesh/32bit-tags"]
@@ -34,6 +35,14 @@ name = "adapt_ellipse"
 
 [[example]]
 name = "cube_cylinder"
+
+[[bench]]
+name = "remesh_3d"
+harness = false
+
+[[bench]]
+name = "remesh_3d_surf"
+harness = false
 
 [lints]
 workspace = true

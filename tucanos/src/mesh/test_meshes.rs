@@ -441,12 +441,43 @@ impl Geometry<3> for ConcentricSpheres {
 }
 
 #[must_use]
-pub fn concentric_spheres_mesh(nr: usize) -> Mesh3d {
+pub fn concentric_spheres_mesh(n: usize) -> BoundaryMesh3d {
+    let surf: BoundaryMesh3d = sphere_mesh(1.0, n);
+    let n_verts = surf.n_verts();
+
+    let mut res = BoundaryMesh3d::empty();
+
+    // Inner sphere (tag 1): normals must point toward the center.
+    for v in surf.verts() {
+        res.add_verts(once(0.5 * v));
+    }
+    for mut f in surf.elems() {
+        f.invert();
+        res.add_elems_and_tags(once((f, 1)));
+    }
+
+    // Outer sphere (tag 2): keep outward orientation.
+    for v in surf.verts() {
+        res.add_verts(once(v));
+    }
+    for f in surf.elems() {
+        res.add_elems_and_tags(once((
+            Triangle::new(f.get(0) + n_verts, f.get(1) + n_verts, f.get(2) + n_verts),
+            2,
+        )));
+    }
+
+    res.fix().unwrap();
+    res
+}
+
+#[must_use]
+pub fn concentric_spheres_volume_mesh(nr: usize, n: usize) -> Mesh3d {
     assert!(nr >= 2);
     let dr = 0.5 / (nr as f64 - 1.0);
 
-    let surf: BoundaryMesh3d = sphere_mesh(1.0, 0);
-    let n = surf.n_verts();
+    let surf: BoundaryMesh3d = sphere_mesh(1.0, n);
+    let n_verts = surf.n_verts();
 
     let mut res = GenericMesh::empty();
 
@@ -456,7 +487,7 @@ pub fn concentric_spheres_mesh(nr: usize) -> Mesh3d {
     }
 
     for i in 0..nr - 1 {
-        let offset = i * n;
+        let offset = i * n_verts;
         for v in surf.verts() {
             let nrm = v.norm();
             res.add_verts(once((0.5 + (i as f64 + 1.0) * dr / nrm) * v));
@@ -466,9 +497,9 @@ pub fn concentric_spheres_mesh(nr: usize) -> Mesh3d {
                 f.get(0) + offset,
                 f.get(1) + offset,
                 f.get(2) + offset,
-                f.get(0) + offset + n,
-                f.get(1) + offset + n,
-                f.get(2) + offset + n,
+                f.get(0) + offset + n_verts,
+                f.get(1) + offset + n_verts,
+                f.get(2) + offset + n_verts,
             );
             let tets = pri2tets(&pri);
             res.add_elems(tets.iter().copied(), repeat_n(1, 3));
@@ -479,7 +510,7 @@ pub fn concentric_spheres_mesh(nr: usize) -> Mesh3d {
         f.invert();
         res.add_faces(once(Triangle::new(f.get(0), f.get(1), f.get(2))), once(1));
         f.invert();
-        let offset = (nr - 1) * n;
+        let offset = (nr - 1) * n_verts;
         res.add_faces(
             once(Triangle::new(
                 f.get(0) + offset,
