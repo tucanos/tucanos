@@ -64,6 +64,6 @@ jobs:
           auto-push: ${{ github.event_name == 'push' }}
           gh-pages-branch: gh-pages
           benchmark-data-dir-path: dev/bench
-          comment-on-alert: true
+          comment-on-alert: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
           alert-threshold: 120%
           summary-always: true
