@@ -267,7 +267,7 @@ impl<S: Simplex> FaceConnectivity<S> {
     }
 
     /// Iterator over `(face_index, elements)`
-    pub fn values(&self) -> impl ExactSizeIterator<Item = (usize, &[usize])> + '_ {
+    pub fn values(&self) -> impl ExactSizeIterator<Item = (usize, &[usize])> + Clone + '_ {
         (0..self.len()).map(move |i| (i, self.elems.row(i)))
     }
 }
