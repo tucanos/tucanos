@@ -28,6 +28,12 @@ impl<T: Idx> From<[T; 4]> for Tetrahedron<T> {
     }
 }
 
+impl<T: Idx> From<Tetrahedron<T>> for [T; 4] {
+    fn from(value: Tetrahedron<T>) -> Self {
+        value.0
+    }
+}
+
 impl<T: Idx> IntoIterator for Tetrahedron<T> {
     type Item = usize;
     type IntoIter = std::iter::Map<std::array::IntoIter<T, 4>, fn(T) -> usize>;
