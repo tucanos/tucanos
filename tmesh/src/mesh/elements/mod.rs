@@ -154,6 +154,12 @@ impl<T: Idx> TryFrom<&[T]> for Prism<T> {
     }
 }
 
+impl<T: Idx> From<[T; 6]> for Prism<T> {
+    fn from(array: [T; 6]) -> Self {
+        Self(array)
+    }
+}
+
 /// Pyramid
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Pyramid<T: Idx>([T; 5]);
@@ -205,6 +211,12 @@ impl<T: Idx> TryFrom<&[T]> for Pyramid<T> {
     }
 }
 
+impl<T: Idx> From<[T; 5]> for Pyramid<T> {
+    fn from(array: [T; 5]) -> Self {
+        Self(array)
+    }
+}
+
 /// Quadrangle
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Quadrangle<T: Idx>([T; 4]);
@@ -252,5 +264,11 @@ impl<T: Idx> TryFrom<&[T]> for Quadrangle<T> {
     type Error = std::array::TryFromSliceError;
     fn try_from(slice: &[T]) -> Result<Self, Self::Error> {
         Ok(Self(slice.try_into()?))
+    }
+}
+
+impl<T: Idx> From<[T; 4]> for Quadrangle<T> {
+    fn from(array: [T; 4]) -> Self {
+        Self(array)
     }
 }
