@@ -27,6 +27,12 @@ impl<T: Idx> From<[T; 3]> for Triangle<T> {
     }
 }
 
+impl<T: Idx> From<Triangle<T>> for [T; 3] {
+    fn from(value: Triangle<T>) -> Self {
+        value.0
+    }
+}
+
 impl<T: Idx> IntoIterator for Triangle<T> {
     type Item = usize;
     type IntoIter = std::iter::Map<std::array::IntoIter<T, 3>, fn(T) -> usize>;

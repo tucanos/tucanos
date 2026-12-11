@@ -102,6 +102,12 @@ impl<T: Idx> From<[T; 8]> for Hexahedron<T> {
     }
 }
 
+impl<T: Idx> From<Hexahedron<T>> for [T; 8] {
+    fn from(value: Hexahedron<T>) -> Self {
+        value.0
+    }
+}
+
 /// Prism
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Prism<T: Idx>([T; 6]);
@@ -151,6 +157,18 @@ impl<T: Idx> TryFrom<&[T]> for Prism<T> {
     type Error = std::array::TryFromSliceError;
     fn try_from(slice: &[T]) -> Result<Self, Self::Error> {
         Ok(Self(slice.try_into()?))
+    }
+}
+
+impl<T: Idx> From<[T; 6]> for Prism<T> {
+    fn from(array: [T; 6]) -> Self {
+        Self(array)
+    }
+}
+
+impl<T: Idx> From<Prism<T>> for [T; 6] {
+    fn from(value: Prism<T>) -> Self {
+        value.0
     }
 }
 
@@ -205,6 +223,18 @@ impl<T: Idx> TryFrom<&[T]> for Pyramid<T> {
     }
 }
 
+impl<T: Idx> From<[T; 5]> for Pyramid<T> {
+    fn from(array: [T; 5]) -> Self {
+        Self(array)
+    }
+}
+
+impl<T: Idx> From<Pyramid<T>> for [T; 5] {
+    fn from(value: Pyramid<T>) -> Self {
+        value.0
+    }
+}
+
 /// Quadrangle
 #[derive(Default, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Quadrangle<T: Idx>([T; 4]);
@@ -252,5 +282,17 @@ impl<T: Idx> TryFrom<&[T]> for Quadrangle<T> {
     type Error = std::array::TryFromSliceError;
     fn try_from(slice: &[T]) -> Result<Self, Self::Error> {
         Ok(Self(slice.try_into()?))
+    }
+}
+
+impl<T: Idx> From<[T; 4]> for Quadrangle<T> {
+    fn from(array: [T; 4]) -> Self {
+        Self(array)
+    }
+}
+
+impl<T: Idx> From<Quadrangle<T>> for [T; 4] {
+    fn from(value: Quadrangle<T>) -> Self {
+        value.0
     }
 }
