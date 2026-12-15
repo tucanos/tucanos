@@ -116,6 +116,10 @@ impl<const D: usize> Metric<D> for IsoMetric<D> {
     fn control_step(&mut self, other: &Self, f: f64) {
         self.0 = f64::min(self.0, other.0 * f).max(other.0 / f);
     }
+
+    fn rotate(&self, _rot: &nalgebra::SMatrix<f64, D, D>) -> Self {
+        *self
+    }
 }
 
 impl<const D: usize> IntoIterator for IsoMetric<D> {

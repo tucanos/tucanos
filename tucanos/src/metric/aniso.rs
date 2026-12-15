@@ -305,6 +305,11 @@ where
         // h <- s * h, i.e. M <- M / s^2
         self.scale_aniso(1.0 / (s * s));
     }
+
+    fn rotate(&self, rot: &SMatrix<f64, D, D>) -> Self {
+        let mat = rot.tr_mul(&self.as_mat()) * rot;
+        Self::from_mat(mat)
+    }
 }
 
 /// Anisotropic metric in 2D, represented with 3 scalars $`(x_0,x_1,x_2)`$
