@@ -27,7 +27,7 @@ impl<const D: usize> PointIndex<D> {
         Self { tree }
     }
 
-    /// Get the index of the nearest point & the distance
+    /// Get the index of the nearest point & the squared distance
     #[must_use]
     pub fn nearest_vert(&self, pt: &Vertex<D>) -> (usize, f64) {
         let r = self
