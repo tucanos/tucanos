@@ -5,8 +5,10 @@ mod geometry;
 mod mesh;
 mod metric;
 mod parallel;
+mod periodic;
 mod poly;
 mod remesher;
+
 use numpy::{
     PyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray, PyReadonlyArray1,
     PyUntypedArrayMethods, ndarray::Dimension,
@@ -145,10 +147,16 @@ pub fn pytucanos(_py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<remesher::PySmoothingMethod>()?;
     m.add_class::<remesher::PyRemeshingStep>()?;
     m.add_class::<remesher::PyRemesherParams>()?;
+    m.add_class::<periodic::PyPeriodicity2d>()?;
+    m.add_class::<periodic::PyPeriodicity3d>()?;
     m.add_class::<remesher::Remesher2dIso>()?;
     m.add_class::<remesher::Remesher2dAniso>()?;
     m.add_class::<remesher::Remesher3dIso>()?;
     m.add_class::<remesher::Remesher3dAniso>()?;
+    m.add_class::<periodic::PeriodicRemesher2dIso>()?;
+    m.add_class::<periodic::PeriodicRemesher2dAniso>()?;
+    m.add_class::<periodic::PeriodicRemesher3dIso>()?;
+    m.add_class::<periodic::PeriodicRemesher3dAniso>()?;
     m.add_class::<parallel::PyParallelRemesherParams>()?;
     m.add_class::<parallel::ParallelRemesher2dIso>()?;
     m.add_class::<parallel::ParallelRemesher2dAniso>()?;
@@ -158,6 +166,10 @@ pub fn pytucanos(_py: Python<'_>, m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<remesher::Remesher2dAnisoQuadratic>()?;
     m.add_class::<remesher::Remesher3dIsoQuadratic>()?;
     m.add_class::<remesher::Remesher3dAnisoQuadratic>()?;
+    m.add_class::<periodic::PeriodicRemesher2dIsoQuadratic>()?;
+    m.add_class::<periodic::PeriodicRemesher2dAnisoQuadratic>()?;
+    m.add_class::<periodic::PeriodicRemesher3dIsoQuadratic>()?;
+    m.add_class::<periodic::PeriodicRemesher3dAnisoQuadratic>()?;
     m.add_class::<parallel::ParallelRemesher2dIsoQuadratic>()?;
     m.add_class::<parallel::ParallelRemesher2dAnisoQuadratic>()?;
     m.add_class::<parallel::ParallelRemesher3dIsoQuadratic>()?;

@@ -1,0 +1,988 @@
+use std::collections::HashMap;
+
+use nalgebra::{SMatrix, SVector};
+use tmesh::{
+    Error, Result, Tag, Vertex,
+    mesh::{GenericMesh, Mesh, Simplex, SubMesh},
+    spatialindex::PointIndex,
+};
+
+use crate::{
+    Dim, TopoTag,
+    geometry::Geometry,
+    mesh::{MeshTopology, Topology},
+    metric::Metric,
+    remesher::{Remesher, RemesherParams},
+};
+
+#[derive(Debug, Clone, Copy)]
+/// Rigid transform used to map the `from` periodic side to the `to` side.
+///
+/// The map is defined as:
+/// x' = R (x - c) + c + t
+/// where:
+/// - `R` is a rotation matrix,
+/// - `c` is the rotation center,
+/// - `t` is an optional translation.
+pub struct Transformation<const D: usize> {
+    pub translation: SVector<f64, D>,
+    pub rotation: SMatrix<f64, D, D>,
+    pub center: SVector<f64, D>,
+}
+
+impl<const D: usize> Transformation<D> {
+    /// Apply the full periodic transform to a point.
+    pub fn apply(&self, point: &SVector<f64, D>) -> SVector<f64, D> {
+        self.rotation * (point - self.center) + self.center + self.translation
+    }
+
+    /// Apply only the rotational part to a vector (for normals and directions).
+    #[must_use]
+    pub const fn rotation(&self) -> &SMatrix<f64, D, D> {
+        &self.rotation
+    }
+
+    /// Apply the inverse transform.
+    pub fn apply_inverse(&self, point: &SVector<f64, D>) -> SVector<f64, D> {
+        self.rotation.transpose() * (point - self.translation - self.center) + self.center
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+/// Periodic boundary relation between two boundary tags.
+///
+/// Faces tagged `from` are expected to match faces tagged `to` after applying
+/// `transform`.
+pub struct Periodicity<const D: usize> {
+    pub from: Tag,
+    pub to: Tag,
+    pub transform: Transformation<D>,
+}
+
+impl<const D: usize> Periodicity<D> {
+    /// Build a pure-translation periodic relation.
+    pub fn translation(from: Tag, to: Tag, translation: impl Into<Vertex<D>>) -> Self {
+        Self {
+            from,
+            to,
+            transform: Transformation {
+                translation: translation.into(),
+                rotation: SMatrix::identity(),
+                center: SVector::zeros(),
+            },
+        }
+    }
+
+    /// Compute vertex correspondences between periodic boundaries and verify
+    /// face-level consistency.
+    ///
+    /// Returned pairs are `(i_from, i_to)` with:
+    /// - `i_from`: vertex index on faces tagged `from`,
+    /// - `i_to`: matching vertex index on faces tagged `to`.
+    pub fn compute<M: Mesh<D>>(&self, msh: &M, tol: f64) -> Result<Vec<(usize, usize)>> {
+        // Algorithm overview (kept in-function on purpose):
+        // 1) Collect periodic boundary vertices for `from` and `to`.
+        // 2) Enforce equal boundary vertex counts on both sides.
+        // 3) Transform `from` vertices and build a nearest-neighbor index.
+        // 4) Match each `to` vertex to its nearest transformed `from` vertex,
+        //    with a tolerance check.
+        // 5) Rebuild every `from` face through the vertex map and verify that
+        //    the mapped face exists on the `to` side.
+
+        // Vertex flag values:
+        // 0: not on periodic boundaries
+        // 1: belongs to at least one `from` face
+        // 2: belongs to at least one `to` face
+        let mut flg = vec![0; msh.n_verts()];
+
+        for (f, t) in msh.faces().zip(msh.ftags()) {
+            if t == self.from {
+                for i in f {
+                    if flg[i] == 2 {
+                        return Err(Error::from(&format!(
+                            "Periodic boundaries {} and {} intersect at vertex {}",
+                            self.from, self.to, i
+                        )));
+                    }
+                    flg[i] = 1;
+                }
+            } else if t == self.to {
+                for i in f {
+                    if flg[i] == 1 {
+                        return Err(Error::from(&format!(
+                            "Periodic boundaries {} and {} intersect at vertex {}",
+                            self.from, self.to, i
+                        )));
+                    }
+                    flg[i] = 2;
+                }
+            }
+        }
+
+        let n_from = flg.iter().filter(|&&x| x == 1).count();
+        let n_to = flg.iter().filter(|&&x| x == 2).count();
+        if n_from != n_to {
+            return Err(Error::from(&format!(
+                "Mismatched number of vertices: from = {n_from}, to = {n_to}",
+            )));
+        }
+        if n_from == 0 {
+            return Err(Error::from(&format!(
+                "No vertex in periodic boundaries {} / {}",
+                self.from, self.to
+            )));
+        }
+
+        // `res[k] = (from_vertex_id, to_vertex_id)` with the second component
+        // initially unset.
+        let mut res = Vec::with_capacity(n_from);
+        let mut verts_from = Vec::with_capacity(n_from);
+        for (i, &f) in flg.iter().enumerate() {
+            if f == 1 {
+                res.push((i, usize::MAX));
+                verts_from.push(self.transform.apply(&msh.vert(i)));
+            }
+        }
+
+        // Match every `to` boundary vertex to the closest transformed `from`
+        // vertex, within tolerance.
+        let index = PointIndex::new(verts_from.iter().copied());
+        for (i, &f) in flg.iter().enumerate() {
+            if f == 2 {
+                let (j, d) = index.nearest_vert(&msh.vert(i));
+                if d > tol * tol {
+                    return Err(Error::from(&format!(
+                        "Vertex mismatch: distance = {}",
+                        d.sqrt()
+                    )));
+                }
+                res[j].1 = i;
+            }
+        }
+
+        // Check that periodicity also holds at the face level, not only vertex
+        // proximity: each `from` face must map to an existing `to` face.
+        let mut faces_to = msh
+            .faces()
+            .zip(msh.ftags())
+            .filter(|(_, t)| *t == self.to)
+            .map(|(f, _)| f.sorted())
+            .collect::<Vec<_>>();
+        faces_to.sort_unstable();
+        for (f, t) in msh.faces().zip(msh.ftags()) {
+            if t == self.from {
+                let tmp = <M::C as Simplex>::FACE::from_iter(f.into_iter().map(|i| {
+                    let j = res.binary_search_by(|pair| pair.0.cmp(&i)).unwrap();
+                    res[j].1
+                }))
+                .sorted();
+                if faces_to.binary_search(&tmp).is_err() {
+                    return Err(Error::from(&format!("Face mismatch: {tmp:?}")));
+                }
+            }
+        }
+
+        Ok(res)
+    }
+}
+
+impl Periodicity<2> {
+    /// Build a 2D periodic relation using a rotation around `center`.
+    pub fn rotation(from: Tag, to: Tag, center: impl Into<Vertex<2>>, angle: f64) -> Self {
+        Self {
+            from,
+            to,
+            transform: Transformation {
+                translation: SVector::zeros(),
+                rotation: SMatrix::<f64, 2, 2>::new(
+                    angle.cos(),
+                    -angle.sin(),
+                    angle.sin(),
+                    angle.cos(),
+                ),
+                center: center.into(),
+            },
+        }
+    }
+}
+
+impl Periodicity<3> {
+    /// Build a 3D periodic relation using a rotation of `angle` around the
+    /// axis `(center, axis)`.
+    pub fn rotation(
+        from: Tag,
+        to: Tag,
+        center: impl Into<Vertex<3>>,
+        axis: impl Into<Vertex<3>>,
+        angle: f64,
+    ) -> Result<Self> {
+        let axis = axis.into();
+        let n = axis.norm();
+        if n <= f64::EPSILON {
+            return Err(Error::from("rotation axis must be non-zero"));
+        }
+        let a = axis / n;
+        let (s, c) = angle.sin_cos();
+        let t = 1.0 - c;
+        let rotation = SMatrix::<f64, 3, 3>::new(
+            t * a[0] * a[0] + c,
+            t * a[0] * a[1] - s * a[2],
+            t * a[0] * a[2] + s * a[1],
+            t * a[0] * a[1] + s * a[2],
+            t * a[1] * a[1] + c,
+            t * a[1] * a[2] - s * a[0],
+            t * a[0] * a[2] - s * a[1],
+            t * a[1] * a[2] + s * a[0],
+            t * a[2] * a[2] + c,
+        );
+        Ok(Self {
+            from,
+            to,
+            transform: Transformation {
+                translation: SVector::zeros(),
+                rotation,
+                center: center.into(),
+            },
+        })
+    }
+}
+
+/// Geometry wrapper that transparently redirects geometric queries from one
+/// periodic side to the other.
+///
+/// If a topological tag is in `tag_map`, operations are evaluated on the mapped
+/// tag after applying the periodic transform, then brought back to the original
+/// side when needed.
+pub struct PeriodicGeometry<'a, const D: usize, G: Geometry<D>> {
+    geom: &'a G,
+    periodicity: Periodicity<D>,
+    tag_map: HashMap<TopoTag, (TopoTag, bool)>,
+}
+
+impl<'a, const D: usize, G: Geometry<D>> PeriodicGeometry<'a, D, G> {
+    /// Create a periodic geometry wrapper.
+    pub fn new(geom: &'a G, periodicity: Periodicity<D>) -> Self {
+        Self {
+            geom,
+            periodicity,
+            tag_map: HashMap::new(),
+        }
+    }
+
+    /// Set topological tag remapping.
+    ///
+    /// The boolean indicates whether periodic transform/inverse-transform must
+    /// be applied around the geometry query.
+    pub fn set_tag_map(&mut self, tag_map: HashMap<TopoTag, (TopoTag, bool)>) {
+        self.tag_map = tag_map;
+    }
+}
+
+impl<const D: usize, G: Geometry<D>> Geometry<D> for PeriodicGeometry<'_, D, G> {
+    fn check(&self, _topo: &Topology) -> crate::Result<()> {
+        Ok(())
+    }
+
+    fn project(&self, pt: &mut Vertex<D>, tag: &TopoTag) -> f64 {
+        if let Some((tag2, do_transform)) = self.tag_map.get(tag) {
+            if *do_transform {
+                // Mapped interface entities are evaluated by first pulling points
+                // back to the source side.
+                let mut pt2 = self.periodicity.transform.apply_inverse(pt);
+                let d = self.geom.project(&mut pt2, tag2);
+                *pt = self.periodicity.transform.apply(&pt2);
+                return d;
+            }
+            return self.geom.project(pt, tag2);
+        }
+        self.geom.project(pt, tag)
+    }
+
+    fn cos_angle(&self, pt: &Vertex<D>, n: &Vertex<D>, tag: &TopoTag) -> f64 {
+        if let Some((tag2, do_transform)) = self.tag_map.get(tag) {
+            if *do_transform {
+                let pt2 = self.periodicity.transform.apply_inverse(pt);
+                let n2 = self.periodicity.transform.rotation().transpose() * n;
+                return self.geom.cos_angle(&pt2, &n2, tag2);
+            }
+            return self.geom.cos_angle(pt, n, tag2);
+        }
+        self.geom.cos_angle(pt, n, tag)
+    }
+}
+
+pub struct PeriodicRemesher<const D: usize> {
+    periodicity: Periodicity<D>,
+    n_layers: usize,
+    tol: f64,
+}
+
+type PeriodicSubMeshes<const D: usize, M, T> = (
+    M,
+    M,
+    Vec<T>,
+    HashMap<TopoTag, (TopoTag, bool)>,
+    MeshTopology,
+);
+
+impl<const D: usize> PeriodicRemesher<D> {
+    /// Initialize the remesher
+    #[must_use]
+    pub const fn new(periodicity: Periodicity<D>, n_layers: usize, tol: f64) -> Self {
+        Self {
+            periodicity,
+            n_layers,
+            tol,
+        }
+    }
+
+    /// Identify edge-tag correspondences between the interface mesh and the
+    /// original mesh.
+    ///
+    /// In 3D, edge tags are inferred from their parent face tags by
+    /// `MeshTopology`. Renaming the faces of the transformed band and splitting
+    /// the mesh into interface bands changes those tags, so they no longer
+    /// match the tags understood by the geometry. Recover the original tags by
+    /// mapping the parent face tags back through the face-tag map. Edges from
+    /// the transformed band additionally need a periodic image evaluation;
+    /// edges from the unchanged band only need a tag alias.
+    fn get_edge_tag_maps(
+        orig_topo: &MeshTopology,
+        ifc_topo: &MeshTopology,
+        face_tag_map: &HashMap<TopoTag, (TopoTag, bool)>,
+        from: Tag,
+        to: Tag,
+    ) -> Result<HashMap<TopoTag, (TopoTag, bool)>> {
+        let mut edge_tag_map = HashMap::new();
+        if D != 3 {
+            return Ok(edge_tag_map);
+        }
+
+        for tag in ifc_topo.topo().tags(1) {
+            let node = ifc_topo.topo().get((1, tag)).unwrap();
+            if tag < 0 || node.parents.is_empty() || node.parents.iter().any(|t| *t < 0) {
+                continue;
+            }
+
+            let transformed = node
+                .parents
+                .iter()
+                .any(|t| face_tag_map.contains_key(&(2, *t)));
+            let mut parents = node
+                .parents
+                .iter()
+                .map(|&t| {
+                    if transformed && t == to {
+                        from
+                    } else if let Some(((_, old), _)) = face_tag_map.get(&(2, t)) {
+                        *old
+                    } else {
+                        t
+                    }
+                })
+                .collect::<Vec<_>>();
+            parents.sort_unstable();
+            parents.dedup();
+
+            let matches = orig_topo
+                .topo()
+                .get_from_parents(1, parents.iter().copied());
+            if matches.len() != 1 {
+                return Err(Error::from(&format!(
+                    "Expected one original edge tag for edge {tag} with parents {parents:?}, found {}",
+                    matches.len()
+                )));
+            }
+            let old_tag = matches[0].tag;
+            if old_tag.1 != tag {
+                edge_tag_map.insert((1, tag), (old_tag, transformed));
+            }
+        }
+        Ok(edge_tag_map)
+    }
+
+    /// Tag elements and vertices according to their distance from the periodic
+    /// boundaries: 1 for the `from` band, 2 for the `to` band, and 3 for the core.
+    fn tag_bands<M: Mesh<D>>(&self, mesh: &mut M, n_layers: usize) -> Result<()> {
+        let mut flag = vec![3; mesh.n_verts()];
+        for (f, t) in mesh.faces().zip(mesh.ftags()) {
+            if t == self.periodicity.from {
+                for i in f {
+                    if flag[i] == 2 {
+                        return Err(Error::from(&format!(
+                            "Periodic boundaries {} and {} intersect at vertex {}",
+                            self.periodicity.from, self.periodicity.to, i
+                        )));
+                    }
+                    flag[i] = 1;
+                }
+            } else if t == self.periodicity.to {
+                for i in f {
+                    if flag[i] == 1 {
+                        return Err(Error::from(&format!(
+                            "Periodic boundaries {} and {} intersect at vertex {}",
+                            self.periodicity.from, self.periodicity.to, i
+                        )));
+                    }
+                    flag[i] = 2;
+                }
+            }
+        }
+        let mut new_etag = vec![3; mesh.n_elems()];
+        for i in 0..n_layers {
+            for (e, t) in mesh.elems().zip(new_etag.iter_mut()) {
+                let has_1 = e.into_iter().any(|i_vert| flag[i_vert] == 1);
+                let has_2 = e.into_iter().any(|i_vert| flag[i_vert] == 2);
+                let has_3 = e.into_iter().any(|i_vert| flag[i_vert] == 3);
+                if has_1 && has_2 {
+                    return Err(Error::from(&format!(
+                        "Element {e:?} is within {} layers from both periodic boundaries",
+                        i + 1
+                    )));
+                } else if has_1 && has_3 {
+                    *t = 1;
+                } else if has_2 && has_3 {
+                    *t = 2;
+                }
+            }
+            for (e, t) in mesh.elems().zip(new_etag.iter()) {
+                if *t == 1 || *t == 2 {
+                    for i in e {
+                        flag[i] = *t;
+                    }
+                }
+            }
+        }
+
+        mesh.etags_mut()
+            .zip(new_etag.iter())
+            .for_each(|(t, &new_t)| *t = new_t);
+        Ok(())
+    }
+
+    fn get_submeshes<M: Mesh<D>, T: Metric<D>>(
+        &self,
+        mut mesh: M,
+        n_layers: usize,
+        m: &[T],
+    ) -> Result<PeriodicSubMeshes<D, M, T>> {
+        // Validate that current boundary tags already satisfy periodic matching.
+        self.periodicity.compute(&mesh, self.tol)?;
+
+        let orig_topo = MeshTopology::new(&mesh);
+        self.tag_bands(&mut mesh, n_layers)?;
+
+        let all_faces = mesh.all_faces();
+        let ifc_tags = mesh.tag_internal_faces(&all_faces);
+        mesh.ftags_mut().for_each(|t| {
+            if ifc_tags.contains_key(t) {
+                *t = -(*t);
+            }
+        });
+
+        let max_tag = mesh.ftags().map(Tag::abs).max().unwrap_or(0) + 1;
+
+        let sub_msh_1 = SubMesh::new(&mesh, |t| t == 1);
+        let sub_msh_2 = SubMesh::new(&mesh, |t| t == 2);
+        let sub_msh_3 = SubMesh::new(&mesh, |t| t == 3);
+
+        let m_1 = sub_msh_1
+            .parent_vert_ids
+            .iter()
+            .map(|i| m[*i])
+            .collect::<Vec<_>>();
+        let mut m_2 = sub_msh_2
+            .parent_vert_ids
+            .iter()
+            .map(|i| m[*i])
+            .collect::<Vec<_>>();
+
+        let mut msh_1 = sub_msh_1.mesh;
+        // Move the `from` side onto the `to` side before stitching both
+        // interface bands together.
+        msh_1
+            .verts_mut()
+            .for_each(|x| *x = self.periodicity.transform.apply(x));
+        let mut tag_map = HashMap::new();
+        let face_dim = D as Dim - 1;
+        for t in msh_1.ftags_mut() {
+            if *t != self.periodicity.from {
+                let new_tag = (face_dim, t.signum() * (t.abs() + max_tag));
+                tag_map.entry(new_tag).or_insert(((face_dim, *t), true));
+                *t = new_tag.1;
+            }
+        }
+        let mut msh_2 = sub_msh_2.mesh;
+        // Merge transformed `from`-band into `to`-band to build a single
+        // periodic interface remeshing domain.
+        let (added_verts, _, _) = msh_2.add(
+            &msh_1,
+            |_| true,
+            |t| t != self.periodicity.from,
+            Some(self.tol),
+        );
+        // Rotate the metrics of the added vertices according to the periodic transformation.
+        m_2.extend(
+            added_verts
+                .iter()
+                .map(|i| m_1[*i].rotate(self.periodicity.transform.rotation())),
+        );
+
+        let ifc_topo = MeshTopology::new(&msh_2);
+
+        // (3D only) get the mapping between the edge in the current topo to the geometry edges
+        let edge_tag_map = Self::get_edge_tag_maps(
+            &orig_topo,
+            &ifc_topo,
+            &tag_map,
+            self.periodicity.from,
+            self.periodicity.to,
+        )?;
+        tag_map.extend(edge_tag_map);
+
+        Ok((sub_msh_3.mesh, msh_2, m_2, tag_map, ifc_topo))
+    }
+
+    pub fn remesh<M: Mesh<D>, G: Geometry<D>, T: Metric<D>>(
+        &self,
+        mesh: &mut M,
+        m: &[T],
+        geom: &G,
+        params: &RemesherParams,
+    ) -> Result<GenericMesh<D, M::C>> {
+        if self.n_layers == 0 {
+            return Err(Error::from("n_layers must be at least 1"));
+        }
+        let etag = mesh.etag(0);
+        if mesh.etags().any(|t| t != etag) {
+            return Err(Error::from("Multiple element tags not handled"));
+        }
+
+        // First pass: remesh while keeping periodic boundaries fixed.
+        mesh.ftags_mut().for_each(|t| {
+            if *t == self.periodicity.from || *t == self.periodicity.to {
+                *t = -*t;
+            }
+        });
+        let topo = MeshTopology::new(mesh);
+        let mut remesher = Remesher::new(mesh, &topo, m, geom)?;
+        remesher.remesh(params, geom)?;
+
+        let mut mesh_1 = remesher.to_mesh(false);
+        let m_1 = remesher.metrics();
+
+        // reset the input mesh ftags
+        mesh.ftags_mut().for_each(|t| {
+            if *t == -self.periodicity.from || *t == -self.periodicity.to {
+                *t = -*t;
+            }
+        });
+        mesh_1.ftags_mut().for_each(|t| {
+            if *t == -self.periodicity.from || *t == -self.periodicity.to {
+                *t = -*t;
+            }
+        });
+
+        let (mut core, ifc, ifc_m, tag_map, topo) =
+            self.get_submeshes(mesh_1, self.n_layers, &m_1)?;
+
+        let mut geom = PeriodicGeometry::new(geom, self.periodicity);
+        geom.set_tag_map(tag_map.clone());
+
+        // Second pass: remesh only the stitched interface domain with periodic
+        // geometric redirections.
+        let mut remesher = Remesher::new(&ifc, &topo, &ifc_m, &geom)?;
+        remesher.remesh(params, &geom)?;
+        let mut mesh_2 = remesher.to_mesh(false);
+
+        // Reassemble final mesh by adding the two interface sides back to core.
+        core.add(&mesh_2, |t| t == 2, |_| true, Some(self.tol));
+
+        mesh_2
+            .verts_mut()
+            .for_each(|x| *x = self.periodicity.transform.apply_inverse(x));
+        mesh_2.ftags_mut().for_each(|t| {
+            if *t == self.periodicity.to {
+                *t = self.periodicity.from;
+            }
+        });
+
+        core.add(&mesh_2, |t| t == 1, |_| true, Some(self.tol));
+
+        core.etags_mut().for_each(|t| *t = etag);
+        let face_dim = D as Dim - 1;
+        core.ftags_mut().for_each(|t| {
+            if let Some((tag, _)) = tag_map.get(&(face_dim, *t)) {
+                *t = tag.1;
+            }
+        });
+        core.remove_faces(|t| t < 0);
+        // Reassembling merges vertices from the two interface bands, so stored
+        // face orientation may no longer match the element orientation.
+        let all_faces = core.all_faces();
+        core.fix_faces_orientation(&all_faces);
+        Ok(core)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, f64::consts::PI};
+
+    use tmesh::{
+        Vert2d, assert_delta,
+        mesh::{BoundaryMesh3d, Mesh, Mesh2d, Mesh3d, box_mesh, rectangle_mesh},
+    };
+
+    use crate::{
+        Result,
+        geometry::{Geometry, MeshedGeometry, NoGeometry},
+        mesh::{
+            MeshTopology,
+            test_meshes::{
+                AnnularSectorGeometry2d, test_mesh_2d_rot_sector, test_mesh_3d_rot_sector,
+            },
+        },
+        metric::{AnisoMetric2d, IsoMetric},
+        remesher::{PeriodicGeometry, PeriodicRemesher, Periodicity, RemesherParams},
+    };
+
+    #[test]
+    fn test_periodicity_translation_2d() {
+        let msh: Mesh2d = rectangle_mesh(2.0, 5, 1.0, 6);
+        let from = 2;
+        let to = 4;
+        let periodic = Periodicity::translation(from, to, [-2.0, 0.0]);
+        let map = periodic.compute(&msh, 1e-12).unwrap();
+        assert_eq!(map.len(), 6);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_periodicity_translation_2d_panic() {
+        let msh: Mesh2d = rectangle_mesh(2.0, 5, 1.0, 6);
+        let from = 2;
+        let to = 4;
+        let periodic = Periodicity::translation(from, to, [2.0, 0.0]);
+        let map = periodic.compute(&msh, 1e-12).unwrap();
+        assert_eq!(map.len(), 6);
+    }
+
+    #[test]
+    #[should_panic]
+    fn test_periodicity_translation_2d_panic_2() {
+        let msh: Mesh2d = rectangle_mesh(2.0, 5, 1.0, 6);
+        let from = 1;
+        let to = 4;
+        let periodic = Periodicity::translation(from, to, [2.0, 0.0]);
+        let map = periodic.compute(&msh, 1e-12).unwrap();
+        assert_eq!(map.len(), 6);
+    }
+
+    #[test]
+    fn test_periodicity_translation_3d() {
+        let msh: Mesh3d = box_mesh(2.0, 5, 1.0, 6, 1.0, 4);
+        let from = 5;
+        let to = 6;
+        let periodic = Periodicity::translation(from, to, [2.0, 0.0, 0.0]);
+        let map = periodic.compute(&msh, 1e-12).unwrap();
+        assert_eq!(map.len(), 24);
+    }
+
+    #[test]
+    fn test_remesh_iso_2d() -> Result<()> {
+        let mut msh: Mesh2d = rectangle_mesh(2.0, 10, 1.0, 10);
+        let from = 2;
+        let to = 4;
+        let periodicity = Periodicity::translation(from, to, [-2.0, 0.0]);
+        let m = msh
+            .verts()
+            .map(|x| IsoMetric::from(0.5 * (1.2 - (PI * x[0]).cos()) * (0.1 + x[1] * (1.0 - x[1]))))
+            .collect::<Vec<_>>();
+
+        let n_layers = 2;
+        let tol = 1e-12;
+        let remesher = PeriodicRemesher::new(periodicity, n_layers, tol);
+        let geom = NoGeometry::<2>();
+        let params = RemesherParams::default();
+        let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
+
+        periodicity.compute(&remeshed, 1e-12)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_periodic_geometry_2d() -> Result<()> {
+        let msh = test_mesh_2d_rot_sector(10, 10);
+        let m = msh
+            .verts()
+            .map(|v| {
+                let r = v.norm();
+                let theta = v[1].atan2(v[0]);
+                IsoMetric::from(0.6 * (1.2 + (4.0 * theta).cos()) * (0.1 + (r - 1.0) * (2.0 - r)))
+            })
+            .collect::<Vec<_>>();
+
+        let geom = AnnularSectorGeometry2d;
+        let max_dist_ref = geom.max_distance(&msh);
+        let max_angle_ref = geom.max_normal_angle_cos(&msh).acos().to_degrees();
+
+        let periodicity = Periodicity::<2>::rotation(2, 4, [0.0, 0.0], 0.5 * PI);
+        let remesher = PeriodicRemesher::new(periodicity, 2, 1e-12);
+
+        let (_core, mut ifc, _ifc_m, tag_map, _ifc_topo) = remesher.get_submeshes(msh, 2, &m)?;
+
+        // In 2D all mapped entries should require periodic transform.
+        assert!(tag_map.values().all(|(_, do_transform)| *do_transform));
+
+        // Tag map values must point back to original 2D boundary tags.
+        let mapped_values = tag_map
+            .values()
+            .map(|(mapped, _)| *mapped)
+            .collect::<HashSet<_>>();
+        assert!(mapped_values.contains(&(1, 1)));
+        assert!(mapped_values.contains(&(1, 3)));
+        assert!(mapped_values.iter().any(|(_, t)| *t < 0));
+        assert!(tag_map.keys().all(|(d, _)| *d == 1));
+
+        let mut geom = PeriodicGeometry::new(&geom, periodicity);
+        geom.set_tag_map(tag_map);
+
+        ifc.remove_faces(|t| t < 0);
+        let max_dist = geom.max_distance(&ifc);
+        assert_delta!(max_dist, 0.0, max_dist_ref + 1e-12);
+        let max_angle = geom.max_normal_angle_cos(&ifc).acos().to_degrees();
+        assert_delta!(max_angle, 0.0, max_angle_ref + 1e-12);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_periodic_geometry_3d() -> Result<()> {
+        let msh: Mesh3d = box_mesh(2.0, 5, 1.0, 6, 1.0, 3);
+        let m = msh
+            .verts()
+            .map(|x| IsoMetric::from(2.0 * (1.2 - (PI * x[0]).cos()) * (0.1 + x[1] * (1.0 - x[1]))))
+            .collect::<Vec<_>>();
+
+        let (mut bdy, _) = msh.boundary::<BoundaryMesh3d>();
+        bdy.fix()?;
+        let mut geom = MeshedGeometry::new(&bdy)?;
+        geom.set_topo_map(MeshTopology::new(&msh).topo());
+
+        let max_dist_ref = geom.max_distance(&msh);
+        let max_angle_ref = geom.max_normal_angle_cos(&msh).acos().to_degrees();
+        assert_delta!(max_dist_ref, 0.0, 1e-12_f64);
+        assert_delta!(max_angle_ref, 0.0, 1e-12_f64);
+
+        let periodicity = Periodicity::translation(5, 6, [2.0, 0.0, 0.0]);
+        let remesher = PeriodicRemesher::new(periodicity, 2, 1e-12);
+
+        let (_core, mut ifc, _ifc_m, tag_map, ifc_topo) = remesher.get_submeshes(msh, 2, &m)?;
+
+        // In 3D we expect face mappings and at least some edge-level aliasing.
+        assert!(tag_map.keys().any(|(d, _)| *d == 2));
+        assert!(tag_map.keys().any(|(d, _)| *d == 1));
+        assert!(tag_map.values().any(|(_, do_transform)| !*do_transform));
+
+        let mut periodic_geom = PeriodicGeometry::new(&geom, periodicity);
+        periodic_geom.set_tag_map(tag_map);
+
+        ifc.remove_faces(|t| t < 0);
+        let max_dist = periodic_geom.max_distance(&ifc);
+        assert_delta!(max_dist, 0.0, 1e-12_f64.max(max_dist_ref));
+        let max_angle = periodic_geom.max_normal_angle_cos(&ifc).acos().to_degrees();
+        assert_delta!(max_angle, 0.0, 1e-12_f64.max(max_angle_ref));
+
+        // Get the edges and check projection
+        let (bdy, _indices) = ifc.boundary::<BoundaryMesh3d>();
+        let all_edges = bdy.all_faces();
+        let mut count_2 = 0;
+        let mut count_3 = 0;
+        let topo = ifc_topo.topo();
+        for (&edg, (_, ids)) in &all_edges {
+            let mut tagged_edge = false;
+            if ids.len() == 2 {
+                let tag_0 = bdy.etag(ids[0]);
+                let tag_1 = bdy.etag(ids[1]);
+                if tag_0 != tag_1 {
+                    count_2 += 1;
+                    tagged_edge = true;
+                }
+            } else if ids.len() == 3 {
+                count_3 += 1;
+                tagged_edge = true;
+            } else {
+                assert_eq!(ids.len(), 1);
+            }
+            if tagged_edge {
+                let node = topo.get_from_parents(1, ids.iter().map(|&i| bdy.etag(i)));
+                println!(
+                    "Node from parents: {:?}, {:?}",
+                    node,
+                    ids.iter().map(|&i| bdy.etag(i)).collect::<Vec<_>>()
+                );
+                assert_eq!(node.len(), 1);
+                let etag = node[0].tag;
+                let [i0, i1] = edg.into();
+                let mut pt = 0.5 * (bdy.vert(i0) + bdy.vert(i1));
+                let d = periodic_geom.project(&mut pt, &etag);
+                assert_delta!(d, 0.0, 1e-12);
+            }
+        }
+        assert_eq!(count_2, 2 * 2 * 4); // 2 on each side x 4 corners on a periodic face
+        assert_eq!(count_3, 2 * (5 + 2)); // 2x sides of the periodic face
+
+        println!("Number of edges with different tags: {count_2}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_remesh_iso_2d_rot() -> Result<()> {
+        let mut msh = test_mesh_2d_rot_sector(10, 10);
+        let m = msh
+            .verts()
+            .map(|v| {
+                let r = v.norm();
+                let theta = v[1].atan2(v[0]);
+                IsoMetric::from(0.6 * (1.2 + (4.0 * theta).cos()) * (0.1 + (r - 1.0) * (2.0 - r)))
+            })
+            .collect::<Vec<_>>();
+
+        let geom = AnnularSectorGeometry2d;
+        let max_dist = geom.max_distance(&msh);
+        assert_delta!(max_dist, 0.0, 0.01);
+        let max_angle = geom.max_normal_angle_cos(&msh).acos().to_degrees();
+        assert_delta!(max_angle, 0.0, 1e-6);
+
+        let from = 2;
+        let to = 4;
+        let periodicity = Periodicity::<2>::rotation(from, to, [0.0, 0.0], 0.5 * PI);
+
+        let n_layers = 2;
+        let tol = 1e-12;
+        let remesher = PeriodicRemesher::new(periodicity, n_layers, tol);
+        let params = RemesherParams::default();
+        let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
+
+        periodicity.compute(&remeshed, 1e-12)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_remesh_iso_2d_rot_aniso() -> Result<()> {
+        let mut msh = test_mesh_2d_rot_sector(10, 10);
+        let m = msh
+            .verts()
+            .map(|v| {
+                let theta = v[1].atan2(v[0]);
+                let er = Vert2d::new(theta.cos(), theta.sin());
+                let etheta = Vert2d::new(-theta.sin(), theta.cos());
+                AnisoMetric2d::from_sizes(0.02 * er, 0.2 * etheta)
+            })
+            .collect::<Vec<_>>();
+
+        let geom = AnnularSectorGeometry2d;
+        let max_dist = geom.max_distance(&msh);
+        assert_delta!(max_dist, 0.0, 0.01);
+        let max_angle = geom.max_normal_angle_cos(&msh).acos().to_degrees();
+        assert_delta!(max_angle, 0.0, 1e-6);
+
+        let from = 2;
+        let to = 4;
+        let periodicity = Periodicity::<2>::rotation(from, to, [0.0, 0.0], 0.5 * PI);
+
+        let n_layers = 2;
+        let tol = 1e-12;
+        let remesher = PeriodicRemesher::new(periodicity, n_layers, tol);
+        let geom = NoGeometry::<2>();
+        let params = RemesherParams::default();
+        let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
+
+        periodicity.compute(&remeshed, 1e-12)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_periodicity_intersecting_boundaries() {
+        let mut msh: Mesh3d = box_mesh(1.0, 4, 1.0, 4, 1.0, 4);
+        // x = 0 and y = 0 share the edge (0, 0, z).
+        let periodicity =
+            Periodicity::<3>::rotation(5, 3, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], -0.5 * PI).unwrap();
+        assert!(periodicity.compute(&msh, 1e-12).is_err());
+
+        let m = msh
+            .verts()
+            .map(|_| IsoMetric::from(0.2))
+            .collect::<Vec<_>>();
+        let remesher = PeriodicRemesher::new(periodicity, 1, 1e-12);
+        let geom = NoGeometry::<3>();
+        let params = RemesherParams::default();
+        assert!(remesher.remesh(&mut msh, &m, &geom, &params).is_err());
+    }
+
+    #[test]
+    fn test_periodicity_invalid_3d_rotation_axis() {
+        let err = Periodicity::<3>::rotation(5, 6, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 0.5 * PI)
+            .unwrap_err();
+        assert!(err.to_string().contains("rotation axis must be non-zero"));
+    }
+
+    #[test]
+    fn test_periodic_remesher_invalid_n_layers() {
+        let mut msh: Mesh3d = box_mesh(1.0, 4, 1.0, 4, 1.0, 4);
+        let periodicity = Periodicity::translation(5, 6, [1.0, 0.0, 0.0]);
+        let m = msh
+            .verts()
+            .map(|_| IsoMetric::from(0.2))
+            .collect::<Vec<_>>();
+        let remesher = PeriodicRemesher::new(periodicity, 0, 1e-12);
+        let geom = NoGeometry::<3>();
+        let params = RemesherParams::default();
+        let err = remesher.remesh(&mut msh, &m, &geom, &params).err().unwrap();
+        assert!(err.to_string().contains("n_layers must be at least 1"));
+    }
+
+    #[test]
+    fn test_remesh_aniso_3d_rot() -> Result<()> {
+        // Extrude a 2D annular sector (theta in [pi/4, 3pi/4]) along z.
+        let mut msh = test_mesh_3d_rot_sector(10, 10, 4);
+        let from = 5; // x = 0 -> theta = 3pi/4
+        let to = 6; // x = 2 -> theta = pi/4
+
+        let m = msh
+            .verts()
+            .map(|v| {
+                let theta = v[1].atan2(v[0]);
+                let er = tmesh::Vert3d::new(theta.cos(), theta.sin(), 0.0);
+                let etheta = tmesh::Vert3d::new(-theta.sin(), theta.cos(), 0.0);
+                let ez = tmesh::Vert3d::new(0.0, 0.0, 1.0);
+                crate::metric::AnisoMetric3d::from_sizes(0.12 * er, 0.18 * etheta, 0.24 * ez)
+            })
+            .collect::<Vec<_>>();
+
+        // Map theta = 3pi/4 onto theta = pi/4: -pi/2 rotation around z.
+        let periodicity =
+            Periodicity::<3>::rotation(from, to, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], -0.5 * PI)?;
+
+        let remesher = PeriodicRemesher::new(periodicity, 2, 1e-12);
+        let tmp = test_mesh_3d_rot_sector(2, 50, 2);
+        let (mut bdy, _) = tmp.boundary::<BoundaryMesh3d>();
+        bdy.fix()?;
+        let mut geom = MeshedGeometry::new(&bdy)?;
+        geom.set_topo_map(MeshTopology::new(&msh).topo());
+
+        let params = RemesherParams::default();
+        let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
+
+        let map = periodicity.compute(&remeshed, 1e-10)?;
+        assert_ne!(map.len(), 0);
+        remeshed.check(&remeshed.all_faces())?;
+        // The domain is an annular sector with r in [1, 2], theta in
+        // [pi/4, 3pi/4] and z in [0, 1], whose exact volume is 3pi/4.
+        assert_delta!(remeshed.vol(), 0.75 * PI, 1e-2);
+        assert!(remeshed.n_verts() > 0);
+        assert!(remeshed.etags().all(|t| t == 1));
+        Ok(())
+    }
+}

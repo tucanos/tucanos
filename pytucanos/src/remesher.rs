@@ -1,6 +1,9 @@
 #![allow(clippy::ptr_as_ptr)]
 #![allow(clippy::borrow_as_ptr)]
 #![allow(clippy::ref_as_ptr)]
+// PyO3 classmethods take owned arguments, and these method names are part of the Python API.
+#![allow(clippy::needless_pass_by_value)]
+#![allow(clippy::wrong_self_convention)]
 
 use crate::{
     Idx,

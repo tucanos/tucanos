@@ -6,21 +6,24 @@ from . import (
     BoundaryMesh2d,
     Idx,
     LinearGeometry2d,
+    LinearGeometry3d,
     Mesh2d,
+    Mesh3d,
     ParallelRemesher2dAniso,
     ParallelRemesher2dIso,
     ParallelRemesherParams,
+    Periodicity2d,
+    Periodicity3d,
+    PeriodicRemesher2dIso,
+    PeriodicRemesher3dAniso,
+    PeriodicRemesher3dIso,
     Remesher2dAniso,
     Remesher2dIso,
     RemesherParams,
     RemeshingStep,
 )
-from .mesh import (
-    get_square,
-)
-from .remesh import (
-    update_params,
-)
+from .mesh import get_square
+from .remesh import update_params
 
 
 class TestRemesh(unittest.TestCase):
@@ -80,6 +83,97 @@ class TestRemesh(unittest.TestCase):
 
         self.assertGreater(msh.n_verts(), 100)
         self.assertLess(msh.n_verts(), 200)
+
+    def test_periodicity_2d_compute(self):
+        coords, elems, etags, faces, ftags = get_square(two_tags=False)
+        msh = Mesh2d(coords, elems, etags, faces, ftags).split().split()
+
+        periodicity = Periodicity2d.translation(2, 4, np.array([-1.0, 0.0]))
+        mapping = periodicity.compute(msh, 1e-12)
+
+        self.assertEqual(mapping.shape[1], 2)
+        self.assertGreater(mapping.shape[0], 0)
+
+    def test_periodic_remesh_2d_iso(self):
+        coords, elems, etags, faces, ftags = get_square(two_tags=False)
+        msh = Mesh2d(coords, elems, etags, faces, ftags).split().split()
+        bdy, _ = msh.boundary()
+        geom = LinearGeometry2d(bdy)
+
+        h = 0.1 * np.ones(msh.n_verts()).reshape((-1, 1))
+        periodicity = Periodicity2d.translation(2, 4, np.array([-1.0, 0.0]))
+        remesher = PeriodicRemesher2dIso(periodicity, 2, 1e-12)
+
+        remeshed = remesher.remesh(msh, h, geom, RemesherParams.default())
+        mapping = periodicity.compute(remeshed, 1e-12)
+
+        self.assertTrue(np.allclose(remeshed.vol(), 1.0))
+        self.assertGreater(remeshed.n_verts(), 0)
+        self.assertEqual(mapping.shape[1], 2)
+        self.assertGreater(mapping.shape[0], 0)
+
+    def test_periodicity_3d_compute(self):
+        # Keep this coarse so the test stays light.
+        x = np.linspace(0.0, 2.0, 3)
+        y = np.linspace(0.0, 1.0, 3)
+        z = np.linspace(0.0, 1.0, 3)
+        msh = Mesh3d.box_mesh(x, y, z)
+        periodicity = Periodicity3d.translation(5, 6, np.array([2.0, 0.0, 0.0]))
+
+        mapping = periodicity.compute(msh, 1e-12)
+
+        self.assertEqual(mapping.shape[1], 2)
+        self.assertGreater(mapping.shape[0], 0)
+
+    def test_periodic_remesh_3d_iso(self):
+        # Smoke test: empty step list keeps runtime low while exercising bindings.
+        x = np.linspace(0.0, 2.0, 3)
+        y = np.linspace(0.0, 1.0, 3)
+        z = np.linspace(0.0, 1.0, 3)
+        msh = Mesh3d.box_mesh(x, y, z)
+        bdy, _ = msh.boundary()
+        bdy.fix()
+        geom = LinearGeometry3d(bdy)
+
+        h = 0.3 * np.ones(msh.n_verts()).reshape((-1, 1))
+        periodicity = Periodicity3d.translation(5, 6, np.array([2.0, 0.0, 0.0]))
+        remesher = PeriodicRemesher3dIso(periodicity, 1, 1e-12)
+
+        params = RemesherParams([], False)
+        remeshed = remesher.remesh(msh, h, geom, params)
+        mapping = periodicity.compute(remeshed, 1e-12)
+
+        self.assertTrue(np.allclose(remeshed.vol(), 2.0))
+        self.assertGreater(remeshed.n_verts(), 0)
+        self.assertEqual(mapping.shape[1], 2)
+        self.assertGreater(mapping.shape[0], 0)
+
+    def test_periodic_remesh_3d_aniso(self):
+        # Smoke test with diagonal anisotropic metric in compact 6-component form.
+        x = np.linspace(0.0, 2.0, 3)
+        y = np.linspace(0.0, 1.0, 3)
+        z = np.linspace(0.0, 1.0, 3)
+        msh = Mesh3d.box_mesh(x, y, z)
+        bdy, _ = msh.boundary()
+        bdy.fix()
+        geom = LinearGeometry3d(bdy)
+
+        m = np.zeros((msh.n_verts(), 6))
+        m[:, 0] = 1.0 / 0.3**2
+        m[:, 1] = 1.0 / 0.3**2
+        m[:, 2] = 1.0 / 0.3**2
+
+        periodicity = Periodicity3d.translation(5, 6, np.array([2.0, 0.0, 0.0]))
+        remesher = PeriodicRemesher3dAniso(periodicity, 1, 1e-12)
+
+        params = RemesherParams([], False)
+        remeshed = remesher.remesh(msh, m, geom, params)
+        mapping = periodicity.compute(remeshed, 1e-12)
+
+        self.assertTrue(np.allclose(remeshed.vol(), 2.0))
+        self.assertGreater(remeshed.n_verts(), 0)
+        self.assertEqual(mapping.shape[1], 2)
+        self.assertGreater(mapping.shape[0], 0)
 
     def test_2d_iso_circle(self):
         coords, elems, etags, faces, ftags = get_square()

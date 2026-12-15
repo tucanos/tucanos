@@ -8,6 +8,7 @@ use crate::Result;
 pub use aniso::{AnisoMetric, AnisoMetric2d, AnisoMetric3d};
 pub use field::{MetricField, implied::ImpliedMetric};
 pub use iso::IsoMetric;
+use nalgebra::SMatrix;
 use tmesh::mesh::{GSimplex, Simplex};
 
 use std::fmt::Debug;
@@ -170,6 +171,10 @@ pub trait Metric<const D: usize>:
         );
         q
     }
+
+    /// Rotate the metric
+    #[must_use]
+    fn rotate(&self, rot: &SMatrix<f64, D, D>) -> Self;
 }
 
 #[derive(Debug)]
