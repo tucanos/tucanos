@@ -906,12 +906,13 @@ mod tests {
     }
 
     #[test]
-    fn test_periodicity_intersecting_boundaries() {
+    fn test_periodicity_intersecting_boundaries() -> Result<()> {
         let mut msh: Mesh3d = box_mesh(1.0, 4, 1.0, 4, 1.0, 4);
-        // x = 0 and y = 0 share the edge (0, 0, z).
+        // x = 0 and y = 0 share the edge (0, 0, z). The intersection is fixed by
+        // this rotation, so periodic matching/remeshing is allowed.
         let periodicity =
             Periodicity::<3>::rotation(5, 3, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], -0.5 * PI).unwrap();
-        assert!(periodicity.compute(&msh, 1e-12).is_err());
+        assert!(!periodicity.compute(&msh, 1e-12)?.is_empty());
 
         let m = msh
             .verts()
@@ -920,7 +921,9 @@ mod tests {
         let remesher = PeriodicRemesher::new(periodicity, 1, 1e-12);
         let geom = NoGeometry::<3>();
         let params = RemesherParams::default();
-        assert!(remesher.remesh(&mut msh, &m, &geom, &params).is_err());
+        let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
+        periodicity.compute(&remeshed, 1e-10)?;
+        Ok(())
     }
 
     #[test]
@@ -989,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn test_remesh_2d_rot_intersecting_boundaries() {
+    fn test_remesh_2d_rot_intersecting_boundaries() -> Result<()> {
         // Triangle (0,0), (1,0), (sqrt(2)/2, sqrt(2)/2) with 3 boundary tags.
         // The boundaries meeting at (0,0) are periodic by a 45-degree rotation.
         // This currently fails because compute()/tag_bands() reject shared vertices.
@@ -1007,10 +1010,9 @@ mod tests {
         let geom = NoGeometry::<2>();
         let params = RemesherParams::default();
 
-        let err = remesher
-            .remesh(&mut msh, &m, &geom, &params)
-            .err()
-            .expect("intersecting periodic boundaries are not supported yet");
-        assert!(err.to_string().contains("intersect"));
+        let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
+        periodicity.compute(&remeshed, 1e-10)?;
+        assert_delta!(remeshed.vol(), 0.25 * 2.0_f64.sqrt(), 1e-6);
+        Ok(())
     }
 }
