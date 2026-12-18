@@ -985,4 +985,30 @@ mod tests {
         assert!(remeshed.etags().all(|t| t == 1));
         Ok(())
     }
+
+    #[test]
+    fn test_remesh_2d_rot_intersecting_boundaries() {
+        // Triangle (0,0), (1,0), (sqrt(2)/2, sqrt(2)/2) with 3 boundary tags.
+        // The boundaries meeting at (0,0) are periodic by a 45-degree rotation.
+        // This currently fails because compute()/tag_bands() reject shared vertices.
+        let s2 = std::f64::consts::FRAC_1_SQRT_2;
+        let verts = [[0.0, 0.0], [1.0, 0.0], [s2, s2]];
+        let elems = [[0_u32, 1, 2]];
+        let faces = [[0_u32, 1], [1, 2], [2, 0]];
+        let ftags = [1_i16, 2, 3];
+        let mut msh: Mesh2d = Mesh2d::from_slices(&verts, &elems, &[1_i16], &faces, &ftags);
+        msh = msh.split().split().split();
+
+        let periodicity = Periodicity::<2>::rotation(1, 3, [0.0, 0.0], 0.25 * PI);
+        let m = vec![IsoMetric::<2>::from(0.05); msh.n_verts()];
+        let remesher = PeriodicRemesher::new(periodicity, 1, 1e-12);
+        let geom = NoGeometry::<2>();
+        let params = RemesherParams::default();
+
+        let err = remesher
+            .remesh(&mut msh, &m, &geom, &params)
+            .err()
+            .expect("intersecting periodic boundaries are not supported yet");
+        assert!(err.to_string().contains("intersect"));
+    }
 }
