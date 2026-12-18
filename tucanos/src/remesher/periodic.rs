@@ -173,16 +173,17 @@ impl<const D: usize> Periodicity<D> {
             .map(|(f, _)| f.sorted())
             .collect::<Vec<_>>();
         faces_to.sort_unstable();
+        let mut mapped = Vec::with_capacity(<M::C as Simplex>::FACE::N_VERTS);
         for (f, t) in msh.faces().zip(msh.ftags()) {
             if t == self.from {
-                let mut mapped = Vec::with_capacity(<M::C as Simplex>::FACE::N_VERTS);
+                mapped.clear();
                 for i in f {
                     let j = res.binary_search_by_key(&i, |p| p.0).map_err(|_| {
                         Error::from(&format!("missing periodic map for vertex {i}"))
                     })?;
                     mapped.push(res[j].1);
                 }
-                let tmp = <M::C as Simplex>::FACE::from_iter(mapped).sorted();
+                let tmp = <M::C as Simplex>::FACE::from_iter(mapped.iter().copied()).sorted();
                 if faces_to.binary_search(&tmp).is_err() {
                     return Err(Error::from(&format!("Face mismatch: {tmp:?}")));
                 }
