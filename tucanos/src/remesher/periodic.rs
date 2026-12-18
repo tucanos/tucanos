@@ -394,15 +394,20 @@ impl<const D: usize> PeriodicRemesher<D> {
             let matches = orig_topo
                 .topo()
                 .get_from_parents(1, parents.iter().copied());
-            if matches.len() != 1 {
+            if matches.len() == 1 {
+                let old_tag = matches[0].tag;
+                if old_tag.1 != tag {
+                    edge_tag_map.insert((1, tag), (old_tag, transformed));
+                }
+            } else if transformed {
+                // Intersecting periodic boundaries can create merged interface edges
+                // whose parent set has no unique original counterpart. Skip remap;
+                // projection falls back to untransformed geometry for this edge.
+            } else {
                 return Err(Error::from(&format!(
                     "Expected one original edge tag for edge {tag} with parents {parents:?}, found {}",
                     matches.len()
                 )));
-            }
-            let old_tag = matches[0].tag;
-            if old_tag.1 != tag {
-                edge_tag_map.insert((1, tag), (old_tag, transformed));
             }
         }
         Ok(edge_tag_map)
