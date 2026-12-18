@@ -411,51 +411,46 @@ impl<const D: usize> PeriodicRemesher<D> {
     /// Tag elements and vertices according to their distance from the periodic
     /// boundaries: 1 for the `from` band, 2 for the `to` band, and 3 for the core.
     fn tag_bands<M: Mesh<D>>(&self, mesh: &mut M, n_layers: usize) -> Result<()> {
-        let mut flag = vec![3; mesh.n_verts()];
+        // Vertex flags:
+        // 0: core / unassigned
+        // 1: from-only
+        // 2: to-only
+        // 3: shared by both periodic boundaries (intersection/fixed point)
+        let mut flag = vec![0; mesh.n_verts()];
         for (f, t) in mesh.faces().zip(mesh.ftags()) {
             if t == self.periodicity.from {
                 for i in f {
-                    if flag[i] == 2 {
-                        return Err(Error::from(&format!(
-                            "Periodic boundaries {} and {} intersect at vertex {}",
-                            self.periodicity.from, self.periodicity.to, i
-                        )));
-                    }
-                    flag[i] = 1;
+                    flag[i] |= 1;
                 }
             } else if t == self.periodicity.to {
                 for i in f {
-                    if flag[i] == 1 {
-                        return Err(Error::from(&format!(
-                            "Periodic boundaries {} and {} intersect at vertex {}",
-                            self.periodicity.from, self.periodicity.to, i
-                        )));
-                    }
-                    flag[i] = 2;
+                    flag[i] |= 2;
                 }
             }
         }
         let mut new_etag = vec![3; mesh.n_elems()];
         for i in 0..n_layers {
             for (e, t) in mesh.elems().zip(new_etag.iter_mut()) {
-                let has_1 = e.into_iter().any(|i_vert| flag[i_vert] == 1);
-                let has_2 = e.into_iter().any(|i_vert| flag[i_vert] == 2);
-                let has_3 = e.into_iter().any(|i_vert| flag[i_vert] == 3);
-                if has_1 && has_2 {
+                let has_from = e.into_iter().any(|i_vert| flag[i_vert] == 1);
+                let has_to = e.into_iter().any(|i_vert| flag[i_vert] == 2);
+                let has_core = e.into_iter().any(|i_vert| flag[i_vert] == 0);
+                if has_from && has_to {
                     return Err(Error::from(&format!(
                         "Element {e:?} is within {} layers from both periodic boundaries",
                         i + 1
                     )));
-                } else if has_1 && has_3 {
+                } else if has_from && (has_core || *t == 3) {
                     *t = 1;
-                } else if has_2 && has_3 {
+                } else if has_to && (has_core || *t == 3) {
                     *t = 2;
                 }
             }
             for (e, t) in mesh.elems().zip(new_etag.iter()) {
                 if *t == 1 || *t == 2 {
                     for i in e {
-                        flag[i] = *t;
+                        if flag[i] == 0 {
+                            flag[i] = *t;
+                        }
                     }
                 }
             }
