@@ -80,88 +80,92 @@ impl<const D: usize> Periodicity<D> {
     /// - `i_from`: vertex index on faces tagged `from`,
     /// - `i_to`: matching vertex index on faces tagged `to`.
     pub fn compute<M: Mesh<D>>(&self, msh: &M, tol: f64) -> Result<Vec<(usize, usize)>> {
-        // Algorithm overview (kept in-function on purpose):
         // 1) Collect periodic boundary vertices for `from` and `to`.
-        // 2) Enforce equal boundary vertex counts on both sides.
-        // 3) Transform `from` vertices and build a nearest-neighbor index.
-        // 4) Match each `to` vertex to its nearest transformed `from` vertex,
-        //    with a tolerance check.
-        // 5) Rebuild every `from` face through the vertex map and verify that
+        // 2) Allow shared intersection vertices only when they are fixed points.
+        // 3) Match each `to`-only vertex to the closest transformed `from`-only
+        //    vertex, with a tolerance check.
+        // 4) Rebuild every `from` face through the vertex map and verify that
         //    the mapped face exists on the `to` side.
-
-        // Vertex flag values:
-        // 0: not on periodic boundaries
-        // 1: belongs to at least one `from` face
-        // 2: belongs to at least one `to` face
-        let mut flg = vec![0; msh.n_verts()];
-
+        let mut on_from = vec![false; msh.n_verts()];
+        let mut on_to = vec![false; msh.n_verts()];
         for (f, t) in msh.faces().zip(msh.ftags()) {
             if t == self.from {
                 for i in f {
-                    if flg[i] == 2 {
-                        return Err(Error::from(&format!(
-                            "Periodic boundaries {} and {} intersect at vertex {}",
-                            self.from, self.to, i
-                        )));
-                    }
-                    flg[i] = 1;
+                    on_from[i] = true;
                 }
             } else if t == self.to {
                 for i in f {
-                    if flg[i] == 1 {
-                        return Err(Error::from(&format!(
-                            "Periodic boundaries {} and {} intersect at vertex {}",
-                            self.from, self.to, i
-                        )));
-                    }
-                    flg[i] = 2;
+                    on_to[i] = true;
                 }
             }
         }
 
-        let n_from = flg.iter().filter(|&&x| x == 1).count();
-        let n_to = flg.iter().filter(|&&x| x == 2).count();
-        if n_from != n_to {
+        let mut from_only = Vec::new();
+        let mut to_only = Vec::new();
+        let mut both = Vec::new();
+        for (i, (&is_from, &is_to)) in on_from.iter().zip(on_to.iter()).enumerate() {
+            match (is_from, is_to) {
+                (true, true) => both.push(i),
+                (true, false) => from_only.push(i),
+                (false, true) => to_only.push(i),
+                (false, false) => {}
+            }
+        }
+
+        if from_only.len() != to_only.len() {
             return Err(Error::from(&format!(
-                "Mismatched number of vertices: from = {n_from}, to = {n_to}",
+                "Mismatched number of vertices: from = {}, to = {}",
+                from_only.len() + both.len(),
+                to_only.len() + both.len()
             )));
         }
-        if n_from == 0 {
+        if from_only.is_empty() && both.is_empty() {
             return Err(Error::from(&format!(
                 "No vertex in periodic boundaries {} / {}",
                 self.from, self.to
             )));
         }
 
-        // `res[k] = (from_vertex_id, to_vertex_id)` with the second component
-        // initially unset.
-        let mut res = Vec::with_capacity(n_from);
-        let mut verts_from = Vec::with_capacity(n_from);
-        for (i, &f) in flg.iter().enumerate() {
-            if f == 1 {
-                res.push((i, usize::MAX));
-                verts_from.push(self.transform.apply(&msh.vert(i)));
+        let tol2 = tol * tol;
+        let mut res = Vec::with_capacity(from_only.len() + both.len());
+        for &i in &both {
+            let p = msh.vert(i);
+            let d2 = (self.transform.apply(&p) - p).norm_squared();
+            if d2 > tol2 {
+                return Err(Error::from(&format!(
+                    "Intersecting periodic vertex {i} is not a fixed point: distance = {}",
+                    d2.sqrt()
+                )));
             }
+            res.push((i, i));
         }
 
-        // Match every `to` boundary vertex to the closest transformed `from`
-        // vertex, within tolerance.
+        let mut verts_from = Vec::with_capacity(from_only.len());
+        for &i in &from_only {
+            verts_from.push(self.transform.apply(&msh.vert(i)));
+        }
+
         let index = PointIndex::new(verts_from.iter().copied());
-        for (i, &f) in flg.iter().enumerate() {
-            if f == 2 {
-                let (j, d) = index.nearest_vert(&msh.vert(i));
-                if d > tol * tol {
-                    return Err(Error::from(&format!(
-                        "Vertex mismatch: distance = {}",
-                        d.sqrt()
-                    )));
-                }
-                res[j].1 = i;
+        let mut used = vec![false; from_only.len()];
+        for &i in &to_only {
+            let (j, d) = index.nearest_vert(&msh.vert(i));
+            if d > tol2 {
+                return Err(Error::from(&format!(
+                    "Vertex mismatch: distance = {}",
+                    d.sqrt()
+                )));
             }
+            if used[j] {
+                return Err(Error::from(&format!(
+                    "Duplicate periodic vertex match for from vertex {}",
+                    from_only[j]
+                )));
+            }
+            used[j] = true;
+            res.push((from_only[j], i));
         }
+        res.sort_unstable_by_key(|p| p.0);
 
-        // Check that periodicity also holds at the face level, not only vertex
-        // proximity: each `from` face must map to an existing `to` face.
         let mut faces_to = msh
             .faces()
             .zip(msh.ftags())
@@ -171,11 +175,14 @@ impl<const D: usize> Periodicity<D> {
         faces_to.sort_unstable();
         for (f, t) in msh.faces().zip(msh.ftags()) {
             if t == self.from {
-                let tmp = <M::C as Simplex>::FACE::from_iter(f.into_iter().map(|i| {
-                    let j = res.binary_search_by(|pair| pair.0.cmp(&i)).unwrap();
-                    res[j].1
-                }))
-                .sorted();
+                let mut mapped = Vec::with_capacity(<M::C as Simplex>::FACE::N_VERTS as usize);
+                for i in f {
+                    let j = res.binary_search_by_key(&i, |p| p.0).map_err(|_| {
+                        Error::from(&format!("missing periodic map for vertex {i}"))
+                    })?;
+                    mapped.push(res[j].1);
+                }
+                let tmp = <M::C as Simplex>::FACE::from_iter(mapped).sorted();
                 if faces_to.binary_search(&tmp).is_err() {
                     return Err(Error::from(&format!("Face mismatch: {tmp:?}")));
                 }
