@@ -175,7 +175,7 @@ impl<const D: usize> Periodicity<D> {
         faces_to.sort_unstable();
         for (f, t) in msh.faces().zip(msh.ftags()) {
             if t == self.from {
-                let mut mapped = Vec::with_capacity(<M::C as Simplex>::FACE::N_VERTS as usize);
+                let mut mapped = Vec::with_capacity(<M::C as Simplex>::FACE::N_VERTS);
                 for i in f {
                     let j = res.binary_search_by_key(&i, |p| p.0).map_err(|_| {
                         Error::from(&format!("missing periodic map for vertex {i}"))
@@ -912,7 +912,8 @@ mod tests {
         // this rotation, so periodic matching/remeshing is allowed.
         let periodicity =
             Periodicity::<3>::rotation(5, 3, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], -0.5 * PI).unwrap();
-        assert!(!periodicity.compute(&msh, 1e-12)?.is_empty());
+        let map = periodicity.compute(&msh, 1e-12)?;
+        assert_ne!(map.len(), 0);
 
         let m = msh
             .verts()
