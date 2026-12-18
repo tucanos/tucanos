@@ -638,7 +638,7 @@ mod tests {
     use std::{collections::HashSet, f64::consts::PI};
 
     use tmesh::{
-        Vert2d, assert_delta,
+        Vert2d, Vert3d, assert_delta,
         mesh::{BoundaryMesh3d, Mesh, Mesh2d, Mesh3d, box_mesh, rectangle_mesh},
     };
 
@@ -651,7 +651,7 @@ mod tests {
                 AnnularSectorGeometry2d, test_mesh_2d_rot_sector, test_mesh_3d_rot_sector,
             },
         },
-        metric::{AnisoMetric2d, IsoMetric},
+        metric::{AnisoMetric2d, AnisoMetric3d, IsoMetric},
         remesher::{PeriodicGeometry, PeriodicRemesher, Periodicity, RemesherParams},
     };
 
@@ -903,33 +903,10 @@ mod tests {
         let n_layers = 2;
         let tol = 1e-12;
         let remesher = PeriodicRemesher::new(periodicity, n_layers, tol);
-        let geom = NoGeometry::<2>();
         let params = RemesherParams::default();
         let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
 
         periodicity.compute(&remeshed, 1e-12)?;
-        Ok(())
-    }
-
-    #[test]
-    fn test_periodicity_intersecting_boundaries() -> Result<()> {
-        let mut msh: Mesh3d = box_mesh(1.0, 4, 1.0, 4, 1.0, 4);
-        // x = 0 and y = 0 share the edge (0, 0, z). The intersection is fixed by
-        // this rotation, so periodic matching/remeshing is allowed.
-        let periodicity =
-            Periodicity::<3>::rotation(5, 3, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], -0.5 * PI).unwrap();
-        let map = periodicity.compute(&msh, 1e-12)?;
-        assert_ne!(map.len(), 0);
-
-        let m = msh
-            .verts()
-            .map(|_| IsoMetric::from(0.2))
-            .collect::<Vec<_>>();
-        let remesher = PeriodicRemesher::new(periodicity, 1, 1e-12);
-        let geom = NoGeometry::<3>();
-        let params = RemesherParams::default();
-        let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
-        periodicity.compute(&remeshed, 1e-10)?;
         Ok(())
     }
 
@@ -966,10 +943,10 @@ mod tests {
             .verts()
             .map(|v| {
                 let theta = v[1].atan2(v[0]);
-                let er = tmesh::Vert3d::new(theta.cos(), theta.sin(), 0.0);
-                let etheta = tmesh::Vert3d::new(-theta.sin(), theta.cos(), 0.0);
-                let ez = tmesh::Vert3d::new(0.0, 0.0, 1.0);
-                crate::metric::AnisoMetric3d::from_sizes(0.12 * er, 0.18 * etheta, 0.24 * ez)
+                let er = Vert3d::new(theta.cos(), theta.sin(), 0.0);
+                let etheta = Vert3d::new(-theta.sin(), theta.cos(), 0.0);
+                let ez = Vert3d::new(0.0, 0.0, 1.0);
+                AnisoMetric3d::from_sizes(0.12 * er, 0.18 * etheta, 0.24 * ez)
             })
             .collect::<Vec<_>>();
 
@@ -1029,6 +1006,33 @@ mod tests {
         let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
         periodicity.compute(&remeshed, 1e-10)?;
         assert_delta!(remeshed.vol(), 0.25 * 2.0_f64.sqrt(), 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn test_remesh_3d_rot_intersecting_boundaries() -> Result<()> {
+        let mut msh: Mesh3d = box_mesh(1.0, 4, 1.0, 4, 1.0, 4);
+        // x = 0 and y = 0 share the edge (0, 0, z). The intersection is fixed by
+        // this rotation, so periodic matching/remeshing is allowed.
+        let periodicity =
+            Periodicity::<3>::rotation(5, 3, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], -0.5 * PI).unwrap();
+        let map = periodicity.compute(&msh, 1e-12)?;
+        assert_ne!(map.len(), 0);
+
+        let m = msh
+            .verts()
+            .map(|v| {
+                let _z = v[2];
+                AnisoMetric3d::from_sizes([0.2, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.1])
+            })
+            .collect::<Vec<_>>();
+        let remesher = PeriodicRemesher::new(periodicity, 1, 1e-12);
+        let geom = NoGeometry::<3>();
+        let params = RemesherParams::default();
+        let remeshed = remesher.remesh(&mut msh, &m, &geom, &params)?;
+        periodicity.compute(&remeshed, 1e-10)?;
+        assert_delta!(remeshed.vol(), 1.0, 1e-6);
+
         Ok(())
     }
 }
