@@ -153,11 +153,14 @@ struct DataArray<'a> {
 
 pub trait Scalar: Sized {
     const TYPE_NAME: &'static str;
+    /// Fixed serialized byte length per element (invalid for variable-length
+    /// types such as `&str` and references to them).
+    const BYTE_LEN: usize = std::mem::size_of::<Self>();
     fn write_ne_bytes(&self, writer: &mut dyn Write) -> Result<()>;
 
     #[must_use]
     fn byte_len(&self) -> usize {
-        std::mem::size_of::<Self>()
+        Self::BYTE_LEN
     }
 }
 
@@ -239,8 +242,13 @@ impl Scalar for f64 {
 
 impl<T: Scalar> Scalar for &T {
     const TYPE_NAME: &'static str = T::TYPE_NAME;
+    const BYTE_LEN: usize = T::BYTE_LEN;
     fn write_ne_bytes(&self, writer: &mut dyn Write) -> Result<()> {
-        (*self).write_ne_bytes(writer)
+        T::write_ne_bytes(*self, writer)
+    }
+
+    fn byte_len(&self) -> usize {
+        T::byte_len(*self)
     }
 }
 
@@ -318,7 +326,7 @@ impl<'a> DataArray<'a> {
             .checked_mul(num_components)
             .expect("DataArray scalar count overflow");
         let byte_len = num_scalars
-            .checked_mul(std::mem::size_of::<IT::Item>())
+            .checked_mul(IT::Item::BYTE_LEN)
             .expect("DataArray byte length overflow");
 
         Self::with_byte_len(name, num_tuples, num_components, byte_len, data)
