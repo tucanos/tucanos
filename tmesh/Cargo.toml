@@ -30,7 +30,7 @@ tucanos-vtkio = { path = "../tucanos-vtkio" }
 argmin = ["dep:argmin", "dep:argmin-math", "dep:argmin-observer-slog"]
 
 [dev-dependencies]
-criterion = { version = "0.7", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [lints]
 workspace = true
