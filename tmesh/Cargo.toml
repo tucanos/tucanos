@@ -10,7 +10,7 @@ nalgebra.workspace = true
 rand.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true
-kdtree = { version = "0.8" }
+kdtree = { version = "0.9" }
 parry3d-f64 = { version = "0.31.1" }
 parry2d-f64 = { version = "0.31.1" }
 coupe = { git = "https://github.com/LIHPC-Computational-Geometry/coupe.git", rev = "20f0de6", optional=true }
