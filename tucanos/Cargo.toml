@@ -19,7 +19,7 @@ libm.workspace = true
 
 [dev-dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
-criterion = { version = "0.7", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 [features]
 32bit-tags = ["tmesh/32bit-tags"]
