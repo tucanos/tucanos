@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nalgebra::{SMatrix, SVector};
 use tmesh::{
@@ -331,6 +331,8 @@ type PeriodicSubMeshes<const D: usize, M, T> = (
     Vec<T>,
     HashMap<TopoTag, (TopoTag, bool)>,
     MeshTopology,
+    HashSet<Tag>,
+    MeshTopology,
 );
 
 impl<const D: usize> PeriodicRemesher<D> {
@@ -360,6 +362,8 @@ impl<const D: usize> PeriodicRemesher<D> {
         face_tag_map: &HashMap<TopoTag, (TopoTag, bool)>,
         from: Tag,
         to: Tag,
+        skip_face_tags: &HashSet<Tag>,
+        strict: bool,
     ) -> Result<HashMap<TopoTag, (TopoTag, bool)>> {
         let mut edge_tag_map = HashMap::new();
         if D != 3 {
@@ -368,7 +372,11 @@ impl<const D: usize> PeriodicRemesher<D> {
 
         for tag in ifc_topo.topo().tags(1) {
             let node = ifc_topo.topo().get((1, tag)).unwrap();
-            if tag < 0 || node.parents.is_empty() || node.parents.iter().any(|t| *t < 0) {
+            if tag < 0
+                || node.parents.is_empty()
+                || node.parents.iter().any(|t| *t < 0)
+                || node.parents.iter().any(|t| skip_face_tags.contains(t))
+            {
                 continue;
             }
 
@@ -404,7 +412,7 @@ impl<const D: usize> PeriodicRemesher<D> {
                 // Intersecting periodic boundaries can create merged interface edges
                 // whose parent set has no unique original counterpart. Skip remap;
                 // projection falls back to untransformed geometry for this edge.
-            } else {
+            } else if strict {
                 return Err(Error::from(&format!(
                     "Expected one original edge tag for edge {tag} with parents {parents:?}, found {}",
                     matches.len()
@@ -480,10 +488,41 @@ impl<const D: usize> PeriodicRemesher<D> {
         let orig_topo = MeshTopology::new(&mesh);
         self.tag_bands(&mut mesh, n_layers)?;
 
+        // Vertices shared by both periodic boundaries lie on their
+        // intersection (e.g. the rotation axis). Faces incident to them are
+        // part of the intersection and must remain remeshable in pass 2.
+        let mut coverage = vec![0u8; mesh.n_verts()];
+        for (f, t) in mesh.faces().zip(mesh.ftags()) {
+            let bit = if t == self.periodicity.from {
+                1
+            } else if t == self.periodicity.to {
+                2
+            } else {
+                0
+            };
+            if bit != 0 {
+                for i in f {
+                    coverage[i] |= bit;
+                }
+            }
+        }
+        let shared = coverage.iter().map(|&c| c == 3).collect::<Vec<_>>();
+
         let all_faces = mesh.all_faces();
         let ifc_tags = mesh.tag_internal_faces(&all_faces);
+
+        // Internal faces incident to the intersection are part of the
+        // intersection itself, not the ifc/core interface: leave them
+        // unfrozen so the axis can be remeshed in pass 2.
+        let mut axis_ifc_tags = HashSet::new();
+        for (f, t) in mesh.faces().zip(mesh.ftags()) {
+            if f.into_iter().any(|i| shared[i]) {
+                axis_ifc_tags.insert(t);
+            }
+        }
+
         mesh.ftags_mut().for_each(|t| {
-            if ifc_tags.contains_key(t) {
+            if ifc_tags.contains_key(t) && !axis_ifc_tags.contains(t) {
                 *t = -(*t);
             }
         });
@@ -529,6 +568,7 @@ impl<const D: usize> PeriodicRemesher<D> {
             |t| t != self.periodicity.from,
             Some(self.tol),
         );
+
         // Rotate the metrics of the added vertices according to the periodic transformation.
         m_2.extend(
             added_verts
@@ -538,6 +578,12 @@ impl<const D: usize> PeriodicRemesher<D> {
 
         let ifc_topo = MeshTopology::new(&msh_2);
 
+        // Edges on the intersection get their tags from the unfrozen internal
+        // faces. Those tags have no counterpart in the original geometry, so
+        // leave them unmapped.
+        let mut skip_face_tags = axis_ifc_tags.clone();
+        skip_face_tags.extend(axis_ifc_tags.iter().map(|&t| t + max_tag));
+
         // (3D only) get the mapping between the edge in the current topo to the geometry edges
         let edge_tag_map = Self::get_edge_tag_maps(
             &orig_topo,
@@ -545,10 +591,24 @@ impl<const D: usize> PeriodicRemesher<D> {
             &tag_map,
             self.periodicity.from,
             self.periodicity.to,
+            &skip_face_tags,
+            true,
         )?;
         tag_map.extend(edge_tag_map);
 
-        Ok((sub_msh_3.mesh, msh_2, m_2, tag_map, ifc_topo))
+        Ok((
+            sub_msh_3.mesh,
+            msh_2,
+            m_2,
+            tag_map,
+            ifc_topo,
+            ifc_tags
+                .keys()
+                .copied()
+                .chain(ifc_tags.keys().map(|&t| t + max_tag))
+                .collect(),
+            orig_topo,
+        ))
     }
 
     pub fn remesh<M: Mesh<D>, G: Geometry<D>, T: Metric<D>>(
@@ -591,10 +651,41 @@ impl<const D: usize> PeriodicRemesher<D> {
             }
         });
 
-        let (mut core, ifc, ifc_m, tag_map, topo) =
+        let (mut core, ifc, ifc_m, mut tag_map, topo, internal_tags, orig_topo) =
             self.get_submeshes(mesh_1, self.n_layers, &m_1)?;
 
         let mut geom = PeriodicGeometry::new(geom, self.periodicity);
+        geom.set_tag_map(tag_map.clone());
+
+        // Refine the stitched interface before freezing its internal faces.
+        // This splits edges on an intersecting periodic boundary (e.g. the
+        // rotation axis) without letting later remeshing steps move them.
+        let split_params = RemesherParams {
+            steps: vec![crate::remesher::RemeshingStep::Split(
+                crate::remesher::SplitParams::default(),
+            )],
+            debug: false,
+        };
+        let mut split_remesher = Remesher::new(&ifc, &topo, &ifc_m, &geom)?;
+        split_remesher.remesh(&split_params, &geom)?;
+        let mut ifc = split_remesher.to_mesh(false);
+        let ifc_m = split_remesher.metrics();
+        ifc.ftags_mut().for_each(|t| {
+            if *t > 0 && internal_tags.contains(t) {
+                *t = -*t;
+            }
+        });
+        let topo = MeshTopology::new(&ifc);
+        let edge_tag_map = Self::get_edge_tag_maps(
+            &orig_topo,
+            &topo,
+            &tag_map,
+            self.periodicity.from,
+            self.periodicity.to,
+            &HashSet::new(),
+            false,
+        )?;
+        tag_map.extend(edge_tag_map);
         geom.set_tag_map(tag_map.clone());
 
         // Second pass: remesh only the stitched interface domain with periodic
@@ -624,7 +715,10 @@ impl<const D: usize> PeriodicRemesher<D> {
                 *t = tag.1;
             }
         });
-        core.remove_faces(|t| t < 0);
+        // Faces created for the internal band interfaces are not part of the
+        // final boundary, whether they were frozen or remeshed around the
+        // periodic intersection.
+        core.remove_faces(|t| t < 0 || internal_tags.contains(&t));
         // Reassembling merges vertices from the two interface bands, so stored
         // face orientation may no longer match the element orientation.
         let all_faces = core.all_faces();
@@ -738,7 +832,8 @@ mod tests {
         let periodicity = Periodicity::<2>::rotation(2, 4, [0.0, 0.0], 0.5 * PI);
         let remesher = PeriodicRemesher::new(periodicity, 2, 1e-12);
 
-        let (_core, mut ifc, _ifc_m, tag_map, _ifc_topo) = remesher.get_submeshes(msh, 2, &m)?;
+        let (_core, mut ifc, _ifc_m, tag_map, _ifc_topo, _, _) =
+            remesher.get_submeshes(msh, 2, &m)?;
 
         // In 2D all mapped entries should require periodic transform.
         assert!(tag_map.values().all(|(_, do_transform)| *do_transform));
@@ -786,7 +881,8 @@ mod tests {
         let periodicity = Periodicity::translation(5, 6, [2.0, 0.0, 0.0]);
         let remesher = PeriodicRemesher::new(periodicity, 2, 1e-12);
 
-        let (_core, mut ifc, _ifc_m, tag_map, ifc_topo) = remesher.get_submeshes(msh, 2, &m)?;
+        let (_core, mut ifc, _ifc_m, tag_map, ifc_topo, _, _) =
+            remesher.get_submeshes(msh, 2, &m)?;
 
         // In 3D we expect face mappings and at least some edge-level aliasing.
         assert!(tag_map.keys().any(|(d, _)| *d == 2));
@@ -1033,6 +1129,14 @@ mod tests {
         periodicity.compute(&remeshed, 1e-10)?;
         assert_delta!(remeshed.vol(), 1.0, 1e-6);
 
+        let axis_verts = remeshed
+            .verts()
+            .filter(|v| v[0].abs() < 1e-10 && v[1].abs() < 1e-10)
+            .count();
+        assert!(
+            axis_verts > 5,
+            "axis vertices were not refined: {axis_verts}"
+        );
         Ok(())
     }
 }
